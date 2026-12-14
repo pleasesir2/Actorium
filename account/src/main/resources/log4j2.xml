@@ -18,7 +18,7 @@
             <PatternLayout pattern="%d{HH:mm:ss.SSS} [%X{trace_id}] [%X{span_id}] [%X{role_id}] [%t] %-5level %logger{36}:%L - %msg%n"/>
         </Console>
 
-        <RollingFile name="ERROR" fileName="${LOG_DIR}/error.log"
+        <RollingFile immediateFlush="false" name="ERROR" fileName="${LOG_DIR}/error.log"
                      filePattern="${ERROR_LOG_FILE_NAME}/%d{yyyyMMdd}/error.log.%d{yyyy-MM-dd}_%i.gz">
             <!-- 仅接收 ERROR 及以上级别（filter 挂在 appender 上：appender-ref 不支持 filter 子元素） -->
             <ThresholdFilter level="ERROR" onMatch="ACCEPT" onMismatch="DENY"/>
@@ -35,7 +35,7 @@
             </DefaultRolloverStrategy>
         </RollingFile>
 
-        <RollingFile name="WARN" fileName="${LOG_DIR}/warn.log"
+        <RollingFile immediateFlush="false" name="WARN" fileName="${LOG_DIR}/warn.log"
                      filePattern="${WARN_LOG_FILE_NAME}/warn.log.%d{yyyy-MM-dd}_%i.gz">
             <!-- 仅接收 WARN 级别：先 DENY ERROR 及以上，再 ACCEPT WARN，其余 DENY -->
             <Filters>
@@ -55,7 +55,7 @@
             </DefaultRolloverStrategy>
         </RollingFile>
 
-        <RollingFile name="COMMON" fileName="${LOG_DIR}/common.log"
+        <RollingFile immediateFlush="false" name="COMMON" fileName="${LOG_DIR}/common.log"
                      filePattern="${COMMON_LOG_FILE_NAME}/%d{yyyyMMdd}/common.log.%d{yyyy-MM-dd}_%i.gz">
             <PatternLayout pattern="${LOG_PATTERN}"/>
             <Policies>
@@ -72,7 +72,7 @@
         </RollingFile>
 
         <!-- 注册中心对账日志（etcd.registry 独立通道，避免周期对账 INFO 刷屏污染 common.log） -->
-        <RollingFile name="ETCD" fileName="${LOG_DIR}/etcd-registry.log"
+        <RollingFile immediateFlush="false" name="ETCD" fileName="${LOG_DIR}/etcd-registry.log"
                      filePattern="${ETCD_LOG_FILE_NAME}/etcd-registry.log.%d{yyyy-MM-dd}_%i.gz">
             <PatternLayout pattern="${LOG_PATTERN_WITH_LEVEL}"/>
             <Policies>
@@ -98,7 +98,7 @@
             <appender-ref ref="ERROR"/>
         </AsyncLogger>
 
-        <!-- 根 logger：includeLocation=true 抓取调用位置（%L 生效的前提） -->
+        <!-- 根 logger：includeLocation=true 只负责 %L（入队前抓一次栈）。正文在后台线程格式化。 -->
         <AsyncRoot level="INFO" includeLocation="true">
             <appender-ref ref="Console"/>
             <appender-ref ref="COMMON"/>

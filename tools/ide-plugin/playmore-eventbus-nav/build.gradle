@@ -1,0 +1,61 @@
+plugins {
+    id 'java'
+    id 'org.jetbrains.intellij.platform' version '2.17.0'
+}
+
+group = 'org.playmore.plugin'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+    intellijPlatform {
+        defaultRepositories()
+    }
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+dependencies {
+    intellijPlatform {
+        // 2025.1 API。sinceBuild 251 能装进 2025.1 / 2025.3 / 2026.1，untilBuild 不封顶。
+        intellijIdeaCommunity('2025.1')
+        bundledPlugin('com.intellij.java')
+        testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform.INSTANCE)
+        testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Plugin.Java.INSTANCE)
+    }
+    testImplementation 'junit:junit:4.13.2'
+}
+
+intellijPlatform {
+    pluginConfiguration {
+        ideaVersion {
+            sinceBuild = '251'
+            untilBuild = provider { null }
+        }
+        description = '''
+            <p>在 EventBus 发送调用与 @Subscribe 处理方法之间跳转。</p>
+            <ul>
+                <li>Ctrl+Click 发送地址，跳到处理方法</li>
+                <li>订阅方法行首显示发送方</li>
+            </ul>
+        '''
+    }
+    buildSearchableOptions = false
+}
+
+tasks.named('test') {
+    maxHeapSize = '2g'
+    testLogging {
+        events 'failed', 'standardError'
+        exceptionFormat 'full'
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}

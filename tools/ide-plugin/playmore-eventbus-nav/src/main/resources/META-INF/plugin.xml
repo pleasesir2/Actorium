@@ -1,0 +1,24 @@
+<idea-plugin>
+    <id>org.playmore.plugin.eventbus-nav</id>
+    <name>Playmore EventBus Navigation</name>
+    <vendor>Playmore Team</vendor>
+    <description><![CDATA[
+        <p>在 EventBus 发送调用与 @Subscribe 处理方法之间跳转：</p>
+        <ul>
+            <li>Ctrl+Click 发送地址，跳到处理方法</li>
+            <li>订阅方法行首显示发送方</li>
+        </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.lang</depends>
+    <depends>com.intellij.java</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <codeInsight.lineMarkerProvider language="JAVA"
+                                         implementationClass="org.playmore.plugin.eventbus.navigation.EventBusLineMarkerProvider"/>
+        <gotoDeclarationHandler
+                implementation="org.playmore.plugin.eventbus.navigation.EventBusGotoDeclarationHandler"/>
+        <projectService serviceImplementation="org.playmore.plugin.eventbus.index.EventBusSnapshotService"/>
+    </extensions>
+</idea-plugin>

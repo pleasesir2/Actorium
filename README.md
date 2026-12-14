@@ -26,13 +26,13 @@ Actorium 是一个轻量级、高性能的游戏服务器框架，基于 **Vert.
 | 组件 | 版本 | 职责 |
 |--|---------|--|
 | OpenJDK | 25+ | 虚拟线程 / 结构化并发 |
-| Vert.x Core | 4.5.35 (LTS) | 事件总线 / Actor 模型 / HTTP Server |
+| Vert.x Core | 4.5.37 (LTS) | 事件总线 / Actor 模型 / HTTP Server |
 | Google Guice | 7.0.0 | 轻量级依赖注入 |
 | Lightbend Config | 1.4.3 | HOCON 配置管理 |
 | gRPC (Vert.x 原生) | 4.5.x | 跨服 RPC 通讯（HTTP/2，不经 grpc-java 传输） |
 | etcd (jetcd) | 0.8.5 | 服务发现 & 配置热更新 |
 | LMAX Disruptor | 3.4.4 | 有序任务管线（confirm / task 事件） |
-| Netty | 4.1.139.Final | 网络传输（Vert.x 底层） |
+| Netty | 4.1.142.Final | 网络传输（Vert.x 底层） |
 | Protobuf | 3.25.5 | 客户端-服务端 & RPC 序列化 |
 | MongoDB | — | 文档数据库（vertx-mongo-client） |
 | Redis | — | 会话注册表 & 缓存（vertx-redis-client） |

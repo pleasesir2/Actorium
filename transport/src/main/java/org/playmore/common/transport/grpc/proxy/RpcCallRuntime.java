@@ -39,6 +39,7 @@ import org.playmore.common.transport.proto.RpcRequest;
 import org.playmore.common.transport.proto.RpcRouteMeta;
 import org.playmore.common.transport.proto.ServerType;
 import org.playmore.common.transport.util.EnvelopeBodyLog;
+import org.playmore.common.transport.util.ProtocolLog;
 import org.playmore.common.util.MdcUtil;
 import org.playmore.common.util.VertxHolder;
 
@@ -475,7 +476,7 @@ public final class RpcCallRuntime {
         // 去重策略（用户裁决）：消息体明细由业务层 [cs-in]/[cs-out] 唯一打印，
         // 传输层 INFO 只留路由元数据，请求体降 DEBUG——信封体 body 经
         // EnvelopeBodyLog 按 cmdId 反解成业务 PB（可读结构体而非二进制串）。
-        // 服务端 [grpc-in] 收到请求 INFO 同步打印（Jaeger 非全量采样，双侧 in/out
+        // 服务端 [grpc-in] 收到请求 INFO 入队（Jaeger 非全量采样，双侧 in/out
         // 全量落盘，逐跳时间戳对账定位耗时），与服务端 [grpc-in] 回包日志对账
         // （安全审计 issue 3：RpcRequest body 含客户端业务体如 BeginGameRq token，禁止全文入日志）
         if (log.isInfoEnabled()) {
@@ -487,7 +488,8 @@ public final class RpcCallRuntime {
         if (log.isDebugEnabled()) {
             try (Scope ignored = OTelInitializer.activate(callContext)) {
                 log.debug("[grpc-out] 请求体: address={}, method={}, cmd={}, req={}",
-                        address, fullMethod, cmdTag(request), EnvelopeBodyLog.safeLog(request));
+                        address, fullMethod, cmdTag(request),
+                        ProtocolLog.lazy(() -> EnvelopeBodyLog.safeLog(request)));
             }
         }
         ServiceMethod<Object, Object> typedMethod = (ServiceMethod<Object, Object>) serviceMethod;

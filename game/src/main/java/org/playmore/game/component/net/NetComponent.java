@@ -24,6 +24,7 @@ import org.playmore.common.transport.proto.RpcGatewayServiceClient;
 import org.playmore.common.transport.proto.PbChannelId;
 import org.playmore.common.transport.proto.ServerType;
 import org.playmore.common.transport.util.ProtoLogSanitizer;
+import org.playmore.common.transport.util.ProtocolLog;
 
 
 import java.util.Objects;
@@ -154,10 +155,11 @@ public class NetComponent implements ComponentLifecycle {
             // 下行明细：按 cmdId 反解业务 PB 打印脱敏后的消息内容，与 [cs-in] 收到消息 / gRPC 层日志对账
             // （安全审计 issue 3：字节载荷/敏感字段不入日志）
             // INFO 关闭时 parseCsBody 反解 + safeLog 遍历脱敏零执行
-            if (log.isInfoEnabled()) {
-                log.info("[cs-out] 发出消息: cmdId={}, code={}, roleId={}, resp={}",
-                        ProtocolNames.tag(message.getCmdId()), message.getCode(), message.getRoleId(),
-                        ProtoLogSanitizer.safeLog(parseCsBody(message)));
+            if (ProtocolLog.LOG.isInfoEnabled()) {
+                GatewayMessage logged = message;
+                ProtocolLog.LOG.info("[cs-out] 发出消息: cmdId={}, code={}, roleId={}, resp={}",
+                        ProtocolNames.tag(logged.getCmdId()), logged.getCode(), logged.getRoleId(),
+                        ProtocolLog.lazy(() -> ProtoLogSanitizer.safeLog(parseCsBody(logged))));
             }
         }
         GatewayMessage routed = message.toBuilder()
@@ -174,10 +176,11 @@ public class NetComponent implements ComponentLifecycle {
      */
     public void publish(BatchGatewayMessage message, int gatewayId) {
         // INFO 关闭时 parseCsBody 反解 + safeLog 遍历脱敏零执行
-        if (log.isInfoEnabled()) {
-            log.info("[cs-out] 发出批量消息: cmdId={}, roleId={}, channelCount={}, resp={}",
-                    ProtocolNames.tag(message.getCmdId()), message.getRoleId(), message.getChannelListCount(),
-                    ProtoLogSanitizer.safeLog(parseCsBody(message)));
+        if (ProtocolLog.LOG.isInfoEnabled()) {
+            BatchGatewayMessage logged = message;
+            ProtocolLog.LOG.info("[cs-out] 发出批量消息: cmdId={}, roleId={}, channelCount={}, resp={}",
+                    ProtocolNames.tag(logged.getCmdId()), logged.getRoleId(), logged.getChannelListCount(),
+                    ProtocolLog.lazy(() -> ProtoLogSanitizer.safeLog(parseCsBody(logged))));
         }
         BatchGatewayMessage routed = message.toBuilder()
                 .setRouteMeta(RpcRoutes.direct(ServerType.GATEWAY, gatewayId).toProto())

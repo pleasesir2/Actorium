@@ -290,7 +290,7 @@ vertx-grpc protoc 插件已退役；其中 `*GrpcClient` 是 `ServiceMethod` 常
 `Future.await(future.timeout(...))`。
 
 带超时的 Vert.x 重载在 `TaskQueue.suspend` 之后对 `CountDownLatch` 做 `await(timeout)`，到点直接抛
-`TimeoutException`，不 `resume()`。Vert.x 4.5.32 与 5.2.1 都是这段实现，官方未修：
+`TimeoutException`，不 `resume()`。4.5.37 标签上的 `Future.await` 仍是这段实现（4.5.32、4.5.36、5.2.1 同样），官方未修：
 
 - 超时返回后，当前 handler 的后续代码与同上下文里已经放行的任务并行。
 - 原 Future 在超时之后才完成时：队列空闲会把 `currentExecutor` 占住且不再拉起 runner，后续任务全部停住；

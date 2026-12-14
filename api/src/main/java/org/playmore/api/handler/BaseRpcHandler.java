@@ -18,6 +18,7 @@ import org.playmore.common.transport.TransportBody;
 import org.playmore.common.transport.grpc.tracing.OTelInitializer;
 import org.playmore.common.transport.proto.RpcRequest;
 import org.playmore.common.transport.util.ProtoLogSanitizer;
+import org.playmore.common.transport.util.ProtocolLog;
 import org.playmore.common.util.ExceptionUtil;
 import org.playmore.common.util.MdcUtil;
 import org.playmore.common.util.NumberUtil;
@@ -270,7 +271,8 @@ public abstract class BaseRpcHandler implements Runnable {
     protected final void bindRequest() throws InvalidProtocolBufferException {
         if (rqParser == null) {
             // 无字段协议（如 ClientClosingNtf）无体可解，也记一条收包明细
-            log.info("[cs-in] 收到消息: cmdId={}, roleId={}, rq=<空协议>", ProtocolNames.tag(rqCmd), roleIdOfPacket());
+            ProtocolLog.LOG.info("[cs-in] 收到消息: cmdId={}, roleId={}, rq=<空协议>",
+                    ProtocolNames.tag(rqCmd), roleIdOfPacket());
             return;
         }
         try {
@@ -282,9 +284,11 @@ public abstract class BaseRpcHandler implements Runnable {
         // 收包明细：打印脱敏后的请求 PB 内容，与 [cs-out] 发出消息 / gRPC 层日志对账
         // （安全审计 issue 3：BeginGameRq 等协议含 token 字段，禁止全文入日志）
         // INFO 关闭时 safeLog 遍历脱敏零执行（与 [grpc-out]/[grpc-in] 调用点守卫一致）
-        if (log.isInfoEnabled()) {
-            log.info("[cs-in] 收到消息: cmdId={}, roleId={}, rq={}", ProtocolNames.tag(rqCmd), roleIdOfPacket(),
-                    ProtoLogSanitizer.safeLog(rqMessage));
+        if (ProtocolLog.LOG.isInfoEnabled()) {
+            Message body = rqMessage;
+            ProtocolLog.LOG.info("[cs-in] 收到消息: cmdId={}, roleId={}, rq={}",
+                    ProtocolNames.tag(rqCmd), roleIdOfPacket(),
+                    ProtocolLog.lazy(() -> ProtoLogSanitizer.safeLog(body)));
         }
     }
 

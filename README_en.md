@@ -26,13 +26,13 @@ Actorium is a lightweight, high-performance game server framework built on **Ver
 | Component | Version | Responsibility |
 |--|---------|--|
 | OpenJDK | 25+ | Virtual threads / Structured concurrency |
-| Vert.x Core | 4.5.35 (LTS) | EventBus / Actor model / HTTP Server |
+| Vert.x Core | 4.5.37 (LTS) | EventBus / Actor model / HTTP Server |
 | Google Guice | 7.0.0 | Lightweight dependency injection |
 | Lightbend Config | 1.4.3 | HOCON configuration management |
 | gRPC (Vert.x native) | 4.5.x | Cross-service RPC (HTTP/2, no grpc-java transport) |
 | etcd (jetcd) | 0.8.5 | Service discovery & config hot-reload |
 | LMAX Disruptor | 3.4.4 | Ordered task pipelines (confirm / task events) |
-| Netty | 4.1.139.Final | Network transport (underlying Vert.x) |
+| Netty | 4.1.142.Final | Network transport (underlying Vert.x) |
 | Protobuf | 3.25.5 | Client-Server & RPC serialization |
 | MongoDB | — | Document database (vertx-mongo-client) |
 | Redis | — | Session registry & caching (vertx-redis-client) |

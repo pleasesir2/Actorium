@@ -18,6 +18,8 @@ import org.playmore.common.transport.proto.PbChannelId;
 import org.playmore.common.transport.proto.RpcGatewayServiceClient;
 import org.playmore.common.transport.proto.PbChannelId;
 import org.playmore.common.transport.proto.ServerType;
+import org.playmore.common.transport.util.ProtoLogSanitizer;
+import org.playmore.common.transport.util.ProtocolLog;
 
 /**
  * 会话推送门面组件（跨服务直推客户端的统一出口）。
@@ -111,7 +113,11 @@ public class SessionPushComponent implements ComponentLifecycle {
                     gatewayService.asyncMessage(message.build());
                     MetricsManager.increment("session.push.sent");
                     // 下行明细：与 NetComponent.publish 的 [cs-out] 同格式（本组件是绕过 game NetComponent 的唯一下行路径）
-                    log.info("[cs-out] 发出消息: cmdId={}, code=0, roleId={}, resp={}", cmdId, roleId, payload);
+                    if (ProtocolLog.LOG.isInfoEnabled()) {
+                        Message logged = payload;
+                        ProtocolLog.LOG.info("[cs-out] 发出消息: cmdId={}, code=0, roleId={}, resp={}",
+                                cmdId, roleId, ProtocolLog.lazy(() -> ProtoLogSanitizer.safeLog(logged)));
+                    }
                     return true;
                 })
                 .recover(e -> {

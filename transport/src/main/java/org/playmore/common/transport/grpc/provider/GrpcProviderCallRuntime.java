@@ -28,6 +28,7 @@ import org.playmore.common.transport.grpc.tracing.OTelInitializer;
 import org.playmore.common.transport.lock.LockContextRuntime;
 import org.playmore.common.transport.proto.EmptyResponse;
 import org.playmore.common.transport.util.EnvelopeBodyLog;
+import org.playmore.common.transport.util.ProtocolLog;
 import org.playmore.common.util.MdcUtil;
 
 import java.util.concurrent.TimeUnit;
@@ -182,7 +183,8 @@ public final class GrpcProviderCallRuntime {
                     try (Scope ignored = OTelInitializer.activate(finalServerContext)) {
                         applyBusinessMdc(finalServerContext, headers);
                         log.debug("[grpc-in] 请求体: method={}, req={}",
-                                method.fullMethodName(), EnvelopeBodyLog.safeLog(message));
+                                method.fullMethodName(),
+                                ProtocolLog.lazy(() -> EnvelopeBodyLog.safeLog(message)));
                     }
                 }
                 invoke(method, mode, handler, request, message, finalServerContext, finalServerSpan, headers);
@@ -258,8 +260,9 @@ public final class GrpcProviderCallRuntime {
                         if (log.isDebugEnabled()) {
                             try (Scope ignored = OTelInitializer.activate(serverContext)) {
                                 applyBusinessMdc(serverContext, headers);
+                                Object body = ar.result();
                                 log.debug("[grpc-in] 回包体: method={}, resp={}",
-                                        fullMethod, EnvelopeBodyLog.safeLog(ar.result()));
+                                        fullMethod, ProtocolLog.lazy(() -> EnvelopeBodyLog.safeLog(body)));
                             }
                         }
                         endServerSpan(serverSpan, sent.failed() ? sent.cause() : null);

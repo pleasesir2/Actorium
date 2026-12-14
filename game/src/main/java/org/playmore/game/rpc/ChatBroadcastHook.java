@@ -8,6 +8,7 @@ import org.playmore.api.rpc.dispatch.RpcDispatchHook;
 import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.metrics.impl.RpcMetric;
 import org.playmore.common.transport.ChatRpcCmd;
+import org.playmore.common.transport.util.ProtocolLog;
 import org.playmore.common.transport.TransportBody;
 import org.playmore.common.transport.proto.ChatBroadcastRq;
 import org.playmore.common.transport.proto.RpcRequest;
@@ -78,7 +79,7 @@ public final class ChatBroadcastHook implements RpcDispatchHook {
         }
         // 收包明细（业务层唯一打印点，与 [cs-in] 同格式对账）：只打元数据，
         // 下行体 body 是 NTF 字节（DEBUG 体日志经 EnvelopeBodyLog 反解）
-        log.info("[cs-in] 聊天广播: ck={}, mid={}, msgId={}, excludeRole={}, broadcastAll={}, innerCmdId={}",
+        ProtocolLog.LOG.info("[cs-in] 聊天广播: ck={}, mid={}, msgId={}, excludeRole={}, broadcastAll={}, innerCmdId={}",
                 rq.getCk(), rq.getMid(), rq.getMsgId(), rq.getExcludeRole(),
                 rq.getBroadcastAll(), rq.getCmdId());
         AppContext.getBean(ChatFanoutIndex.class).fanout(rq);
