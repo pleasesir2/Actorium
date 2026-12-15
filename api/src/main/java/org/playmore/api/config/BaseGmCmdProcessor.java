@@ -9,7 +9,7 @@ import org.playmore.api.annotation.GmCmd;
 import org.playmore.api.domain.gm.GmRelation;
 import org.playmore.api.exception.GameError;
 import org.playmore.api.exception.GameException;
-import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.PlaymoreActor;
 import org.playmore.api.verticle.eventbus.ExternalEventConsumer;
 import org.playmore.api.verticle.eventbus.event.Address;
 import org.playmore.common.util.CheckNull;
@@ -95,5 +95,5 @@ public abstract class BaseGmCmdProcessor {
      * @param consumer 消费逻辑
      * @return gm命令关系
      */
-    protected abstract GmRelation createGmRelation(Class<? extends BaseVerticle> clazz, ExternalEventConsumer consumer);
+    protected abstract GmRelation createGmRelation(Class<? extends PlaymoreActor> clazz, ExternalEventConsumer consumer);
 }

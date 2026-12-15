@@ -1,7 +1,7 @@
 package org.playmore.api.annotation;
 
 
-import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.PlaymoreActor;
 
 import java.lang.annotation.*;
 
@@ -17,11 +17,11 @@ import java.lang.annotation.*;
 public @interface ExternalSubscribe {
 
     /**
-     * 绑定的verticle模块
+     * 绑定的 Actor 类（支持独立 {@link org.playmore.api.verticle.BaseVerticle} 或分片托管的 {@link PlaymoreActor}）
      *
      * @return 对应模块的class
      */
-    Class<? extends BaseVerticle> verticle();
+    Class<? extends PlaymoreActor> verticle();
 
     /**
      * 订阅的 eventbus 事件（引用已存在的事件枚举）。

@@ -4,7 +4,7 @@ package org.playmore.api.verticle.manager;
 import lombok.extern.log4j.Log4j2;
 import org.playmore.api.config.AppContext;
 import org.playmore.api.config.BaseGmCmdProcessor;
-import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.PlaymoreActor;
 import org.playmore.api.verticle.eventbus.ExternalEventConsumer;
 import org.playmore.api.verticle.eventbus.event.Address;
 import org.playmore.common.component.AutoBind;
@@ -38,7 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @AutoBind
 public class ExternalEventManager {
 
-    protected final Map<Class<? extends BaseVerticle>, List<ExternalEventConsumer>> consumerMap = new ConcurrentHashMap<>();
+    protected final Map<Class<? extends PlaymoreActor>, List<ExternalEventConsumer>> consumerMap = new ConcurrentHashMap<>();
 
     /**
      * 原始 Service 类 → 该类所有 ExternalEventConsumer 的映射
@@ -66,7 +66,7 @@ public class ExternalEventManager {
      * 替代原先借 {@link #consumerMap} 的 {@link #hasConsumerFor} 幂等判断——编译期
      * {@code @ExternalSubscribe} 不再注册 consumer，改用本集合保证每个 Verticle 类只登记一次 setter。
      */
-    private final Set<Class<? extends BaseVerticle>> externalInitialized = ConcurrentHashMap.newKeySet();
+    private final Set<Class<? extends PlaymoreActor>> externalInitialized = ConcurrentHashMap.newKeySet();
 
     /**
      * 注册 dispatcher 的 static setter（供编译期生成的 Registrar 调用）
@@ -86,11 +86,11 @@ public class ExternalEventManager {
         }
     }
 
-    public void addConsumer(Class<? extends BaseVerticle> clazz, ExternalEventConsumer consumers) {
+    public void addConsumer(Class<? extends PlaymoreActor> clazz, ExternalEventConsumer consumers) {
         consumerMap.computeIfAbsent(clazz, k -> new ArrayList<>()).add(consumers);
     }
 
-    public List<ExternalEventConsumer> getConsumer(Class<? extends BaseVerticle> clazz) {
+    public List<ExternalEventConsumer> getConsumer(Class<? extends PlaymoreActor> clazz) {
         return consumerMap.get(clazz);
     }
 
@@ -100,7 +100,7 @@ public class ExternalEventManager {
      * @param clazz Verticle 类
      * @return true 表示已注册
      */
-    public boolean hasConsumerFor(Class<? extends BaseVerticle> clazz) {
+    public boolean hasConsumerFor(Class<? extends PlaymoreActor> clazz) {
         List<ExternalEventConsumer> list = consumerMap.get(clazz);
         return list != null && !list.isEmpty();
     }
@@ -114,7 +114,7 @@ public class ExternalEventManager {
      * @param clazz Verticle 类
      * @return 首次调用返回 true，重复调用返回 false
      */
-    public boolean markExternalInitialized(Class<? extends BaseVerticle> clazz) {
+    public boolean markExternalInitialized(Class<? extends PlaymoreActor> clazz) {
         return externalInitialized.add(clazz);
     }
 
@@ -224,7 +224,7 @@ public class ExternalEventManager {
      * @param methodName    方法名
      * @return 新创建的 ExternalEventConsumer，如果注册失败返回 null
      */
-    public ExternalEventConsumer registerDynamic(Class<? extends BaseVerticle> verticleClass,
+    public ExternalEventConsumer registerDynamic(Class<? extends PlaymoreActor> verticleClass,
                                                  Address address,
                                                  Object instance,
                                                  String methodName) {
@@ -286,7 +286,7 @@ public class ExternalEventManager {
      * @param verticleClass 目标 Verticle 类
      * @param consumer      已创建的 ExternalEventConsumer 实例
      */
-    public void addConsumerDirectly(Class<? extends BaseVerticle> verticleClass, ExternalEventConsumer consumer) {
+    public void addConsumerDirectly(Class<? extends PlaymoreActor> verticleClass, ExternalEventConsumer consumer) {
         consumerMap.computeIfAbsent(verticleClass, k -> new CopyOnWriteArrayList<>()).add(consumer);
     }
 }

@@ -43,7 +43,7 @@ public final class CoroutineLineages {
         }
         Context ctx = Vertx.currentContext();
         if (ctx != null) {
-            Object v = ctx.get(LINEAGE_KEY);
+            Object v = readCtx(ctx, LINEAGE_KEY);
             if (v instanceof CoroutineLineage lineage) {
                 return lineage;
             }
@@ -57,7 +57,7 @@ public final class CoroutineLineages {
     public static CoroutineLineage autoRoot() {
         Context ctx = Vertx.currentContext();
         if (ctx != null) {
-            Object existing = ctx.get(LINEAGE_KEY);
+            Object existing = readCtx(ctx, LINEAGE_KEY);
             if (existing instanceof CoroutineLineage lineage) {
                 return lineage;
             }
@@ -66,8 +66,8 @@ public final class CoroutineLineages {
         CoroutineLineage created = CoroutineLineage.root(new LockScopeId(owner, 0L, NEXT_SCOPE.getAndIncrement()));
         TL.set(created);
         if (ctx != null) {
-            ctx.put(LINEAGE_KEY, created);
-            ctx.put(AUTO_ROOT_KEY, Boolean.TRUE);
+            writeCtx(ctx, LINEAGE_KEY, created);
+            writeCtx(ctx, AUTO_ROOT_KEY, Boolean.TRUE);
         }
         STACKS.computeIfAbsent(created, k -> new CoroutineLockHoldStack());
         return created;
@@ -97,7 +97,7 @@ public final class CoroutineLineages {
             return true;
         }
         Context ctx = Vertx.currentContext();
-        return ctx != null && Boolean.TRUE.equals(ctx.get(INBOUND_HINT_KEY));
+        return ctx != null && Boolean.TRUE.equals(readCtx(ctx, INBOUND_HINT_KEY));
     }
 
     private static Scope activate(CoroutineLineage lineage, boolean inboundHint) {
@@ -145,9 +145,9 @@ public final class CoroutineLineages {
         Context ctx = Vertx.currentContext();
         return new LineageState(
                 TL.get(), INBOUND_HINT.get(), ctx,
-                ctx == null ? null : ctx.get(LINEAGE_KEY),
-                ctx == null ? null : ctx.get(INBOUND_HINT_KEY),
-                ctx == null ? null : ctx.get(AUTO_ROOT_KEY));
+                ctx == null ? null : readCtx(ctx, LINEAGE_KEY),
+                ctx == null ? null : readCtx(ctx, INBOUND_HINT_KEY),
+                ctx == null ? null : readCtx(ctx, AUTO_ROOT_KEY));
     }
 
     /**
@@ -214,27 +214,27 @@ public final class CoroutineLineages {
             TL.remove();
             INBOUND_HINT.remove();
             if (ctx != null) {
-                ctx.remove(LINEAGE_KEY);
-                ctx.remove(INBOUND_HINT_KEY);
-                ctx.remove(AUTO_ROOT_KEY);
+                clearCtx(ctx, LINEAGE_KEY);
+                clearCtx(ctx, INBOUND_HINT_KEY);
+                clearCtx(ctx, AUTO_ROOT_KEY);
             }
             return;
         }
         TL.set(next);
         if (ctx != null) {
-            ctx.put(LINEAGE_KEY, next);
+            writeCtx(ctx, LINEAGE_KEY, next);
             // 显式身份换装后 autoRoot 标记不再成立（由 restore0 精确还原）
-            ctx.remove(AUTO_ROOT_KEY);
+            clearCtx(ctx, AUTO_ROOT_KEY);
         }
         if (inboundHint) {
             INBOUND_HINT.set(Boolean.TRUE);
             if (ctx != null) {
-                ctx.put(INBOUND_HINT_KEY, Boolean.TRUE);
+                writeCtx(ctx, INBOUND_HINT_KEY, Boolean.TRUE);
             }
         } else {
             INBOUND_HINT.remove();
             if (ctx != null) {
-                ctx.remove(INBOUND_HINT_KEY);
+                clearCtx(ctx, INBOUND_HINT_KEY);
             }
         }
         STACKS.computeIfAbsent(next, k -> new CoroutineLockHoldStack());
@@ -261,9 +261,9 @@ public final class CoroutineLineages {
 
     private static void restoreCtxKey(Context ctx, Object key, Object value) {
         if (value == null) {
-            ctx.remove(key);
+            clearCtx(ctx, key);
         } else {
-            ctx.put(key, value);
+            writeCtx(ctx, key, value);
         }
     }
 
@@ -295,15 +295,34 @@ public final class CoroutineLineages {
         INBOUND_HINT.remove();
         Context ctx = Vertx.currentContext();
         if (ctx != null) {
-            ctx.remove(LINEAGE_KEY);
-            ctx.remove(AUTO_ROOT_KEY);
-            ctx.remove(INBOUND_HINT_KEY);
+            clearCtx(ctx, LINEAGE_KEY);
+            clearCtx(ctx, AUTO_ROOT_KEY);
+            clearCtx(ctx, INBOUND_HINT_KEY);
         }
     }
 
     public static boolean isAutoRootBound() {
         Context ctx = Vertx.currentContext();
-        return ctx != null && Boolean.TRUE.equals(ctx.get(AUTO_ROOT_KEY));
+        return ctx != null && Boolean.TRUE.equals(readCtx(ctx, AUTO_ROOT_KEY));
+    }
+
+    /**
+     * 任务级状态必须走 duplicate 私有槽。{@code get}/{@code put} 在分片 root 与玩家 duplicate 之间共享，
+     * 定时器回调会读到最后一个写过该分片的玩家的 lineage。
+     */
+    @SuppressWarnings("deprecation")
+    private static Object readCtx(Context ctx, Object key) {
+        return ctx.getLocal(key);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void writeCtx(Context ctx, Object key, Object value) {
+        ctx.putLocal(key, value);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void clearCtx(Context ctx, Object key) {
+        ctx.removeLocal(key);
     }
 
     private static void ObjectsRequire(CoroutineLineage lineage) {

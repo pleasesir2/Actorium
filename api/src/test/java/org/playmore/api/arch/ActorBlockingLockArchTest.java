@@ -5,16 +5,21 @@ import com.tngtech.archunit.core.domain.JavaCall;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.lang.ArchRule;
+import io.vertx.core.Context;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.playmore.api.handler.BaseRpcHandler;
 import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.PlaymoreActor;
 import org.playmore.common.concurrent.lock.CoroutineLockView;
 import org.playmore.common.concurrent.lock.LockNamespace;
 
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.assignableTo;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static org.junit.Assert.assertTrue;
@@ -32,6 +37,8 @@ public class ActorBlockingLockArchTest {
         assertTrue("org.playmore 编译产物为空，架构规则会被空跑", playmoreClasses.size() > 0);
         assertTrue("未扫到 BaseVerticle，规则会被空跑",
                 playmoreClasses.stream().anyMatch(c -> c.getName().equals(BaseVerticle.class.getName())));
+        assertTrue("PlaymoreActor 规则未匹配到任何类，等于没生效",
+                playmoreClasses.that(assignableTo(PlaymoreActor.class)).size() >= 3);
     }
 
     @Test
@@ -44,8 +51,9 @@ public class ActorBlockingLockArchTest {
                         && (call.getTarget().getName().equals("lock")
                         || call.getTarget().getName().equals("lockInterruptibly")));
         ArchRule rule = noClasses()
-                .that().areAssignableTo(BaseVerticle.class)
-                .or().areAssignableTo(BaseRpcHandler.class)
+                .that(assignableTo(BaseVerticle.class)
+                        .or(assignableTo(PlaymoreActor.class))
+                        .or(assignableTo(BaseRpcHandler.class)))
                 .should().callMethodWhere(jdkLock)
                 .because("Actor/Handler 禁止 JDK 阻塞锁等待；业务锁走 CoroutineLock.lockWrite/lockWriteAsync");
         rule.check(playmoreClasses);
@@ -60,9 +68,48 @@ public class ActorBlockingLockArchTest {
                         || (call.getTarget().getName().equals("tryLock")
                         && call.getTarget().getFullName().contains("TimeUnit"))));
         ArchRule rule = noClasses()
-                .that().areAssignableTo(BaseVerticle.class)
+                .that(assignableTo(BaseVerticle.class).or(assignableTo(PlaymoreActor.class)))
                 .should().callMethodWhere(blockingView)
                 .because("EVENT_LOOP / Actor 路径禁止 CoroutineLockView.lock()/tryLock(timeout)（docs/53 A6）");
+        rule.check(playmoreClasses);
+    }
+
+    @Test
+    public void blocking_calls_forbidden_in_actor() {
+        DescribedPredicate<JavaCall> blocking = DescribedPredicate.describe(
+                "Thread.sleep / Object.wait / Future.get / Thread.join / Semaphore.acquire",
+                call -> {
+                    String name = call.getTarget().getName();
+                    var owner = call.getTargetOwner();
+                    if (owner.isEquivalentTo(Thread.class) && ("sleep".equals(name) || "join".equals(name))) {
+                        return true;
+                    }
+                    if (owner.isEquivalentTo(Object.class) && "wait".equals(name)) {
+                        return true;
+                    }
+                    if (owner.isAssignableTo(Future.class) && "get".equals(name)) {
+                        return true;
+                    }
+                    return owner.isAssignableTo(Semaphore.class) && "acquire".equals(name);
+                });
+        ArchRule rule = noClasses()
+                .that().areAssignableTo(PlaymoreActor.class)
+                .and().haveSimpleNameNotEndingWith("Test")
+                .should().callMethodWhere(blocking)
+                .because("Actor 线程被阻塞一次，整个分片连坐；重计算走 PlayerCompute.offload");
+        rule.check(playmoreClasses);
+    }
+
+    @Test
+    public void single_entity_verticle_must_not_put_local() {
+        DescribedPredicate<JavaCall> putLocal = DescribedPredicate.describe(
+                "Context.putLocal",
+                call -> "putLocal".equals(call.getTarget().getName())
+                        && call.getTargetOwner().isAssignableTo(Context.class));
+        ArchRule rule = noClasses()
+                .that().areAssignableTo(BaseVerticle.class)
+                .should().callMethodWhere(putLocal)
+                .because("单实体 Verticle 用 Context.put 绑定 Actor；EventBus duplicate 看不见 root 的 putLocal");
         rule.check(playmoreClasses);
     }
 

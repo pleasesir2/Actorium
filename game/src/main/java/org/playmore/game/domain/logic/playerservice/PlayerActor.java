@@ -1,14 +1,18 @@
 package org.playmore.game.domain.logic.playerservice;
 
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.core.impl.ContextInternal;
 import io.vertx.core.json.JsonObject;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.playmore.api.config.AppContext;
-import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.ActorContext;
+import org.playmore.api.verticle.ActorSlot;
+import org.playmore.api.verticle.PlaymoreActor;
 import org.playmore.api.verticle.db.MongoShardRouter;
-import org.playmore.api.verticle.eventbus.ActorMapKey;
 import org.playmore.api.verticle.msg.MongoOperateMsgBuilder;
 import org.playmore.common.concurrent.lock.CoroutineLockHold;
 import org.playmore.common.concurrent.lock.CoroutineLocks;
@@ -16,6 +20,7 @@ import org.playmore.common.concurrent.lock.LockAcquireDeadline;
 import org.playmore.common.config.AppConfig;
 import org.playmore.common.internal.proto.PbMongoOperateMsg;
 import org.playmore.common.metrics.MetricsManager;
+import org.playmore.common.metrics.impl.ActorMetric;
 import org.playmore.common.msg.ChannelId;
 import org.playmore.common.player.PlayerEntity;
 import org.playmore.common.transport.proto.DisconnectReason;
@@ -38,13 +43,15 @@ import java.time.Duration;
 import java.util.*;
 
 /**
- * 玩家 Actor（Vert.x Verticle 模型）
+ * 玩家实体 Actor（由固定 N 个 {@link PlayerShardActor} 分片 Verticle 按 {@code roleId} 哈希托管）。
  * <p>
- * 每个在线玩家对应一个 PlayerActor 实例，所有消息在同一 Verticle 上下文中串行执行，天然线程安全。
+ * 脱去每玩家独立的 {@code AbstractVerticle} / {@code Deployment} / {@code EventBus Consumer} 重壳，
+ * 成为轻量纯 Java 对象；所有消息在其所属分片 Verticle 的虚拟线程上下文中通过 {@link ActorContext}
+ * 精确绑定后分发，保留全部 {@code PmFuture.await()}、{@code CoroutineLock} 与 {@code $$SubscribeDispatcher} 语义。
  *
  * @author playmore
  */
-public class PlayerActor extends BaseVerticle implements PlayerEntity {
+public class PlayerActor implements PlaymoreActor, PlayerEntity {
 
     private static final Logger log = LogManager.getLogger(PlayerActor.class);
 
@@ -102,15 +109,34 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
             }
         }
         this.dbDirty = dirty;
+        if (dirty) {
+            scheduleFlushTimer();
+        } else if (pendingRetryUpdate == null) {
+            cancelFlushTimer();
+        }
     }
 
     /**
-     * DB 节流定时器 ID（-1 表示未启动）。
+     * 标记本玩家存在待落盘脏数据并按需挂载一次性延迟刷盘定时器（200ms 节流合并）。
+     * <p>
+     * 仅在脏态边沿触发，空闲与离线缓存玩家不持有任何常驻周期定时器。
+     */
+    protected void markDbDirty() {
+        setDbDirty(true);
+    }
+
+    /**
+     * DB 节流一次性延迟定时器 ID（-1 表示当前无待触发刷盘任务）。
      */
     private transient long syncTimerId = -1;
 
     /**
-     * DB 节流定时器间隔（毫秒，v7）
+     * 卸载/停服标记：避免 {@link #stop()} 中 {@code saveNow()} 失败兜底写脏时再次挂起新定时器。
+     */
+    private transient boolean stopping;
+
+    /**
+     * DB 节流延迟间隔（毫秒，v7）
      * <p>
      * 200ms 是一个平衡点：
      * - 足够快：即使服务器崩溃丢失的数据也在可接受范围内
@@ -125,11 +151,6 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
     @Setter
     @Getter
     private transient boolean strength;
-
-    /**
-     * 内存采样计数器（每 150 次 syncTick = 30s 上报一次）
-     */
-    private transient int memoryReportCounter;
 
     /**
      * 登录装配：部署前由 {@link PlayerManagerComponent} 注入的玩家存档文档。
@@ -226,25 +247,160 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
         netComponent.disconnectChannel(roleId, channelId, reason, reasonText);
     }
 
+    /**
+     * 所属分片 Verticle 引用（激活时绑定，卸载时解绑）。
+     */
+    private transient PlayerShardActor shard;
+
+    /** 该玩家私有的 duplicated Context。定时器、回调和 await 恢复都回到这里。 */
+    private transient ContextInternal actorCtx;
+
+    /** 与 {@link #actorCtx} 同生命周期的有界邮箱。 */
+    private transient PlayerMailbox mailbox;
+
+    /** {@link #actorCtx} 上的身份槽。退役时置空，旧任务读到 null。 */
+    private transient ActorSlot slot;
+
+    /**
+     * 本次激活的单调代际令牌（防并发退役/重载 ABA 误删新实例）。
+     */
+    private transient long activationToken;
+
+    /**
+     * 本玩家当前在途消息数（仅在所属分片 Context 同步段内增减，无锁）。
+     */
+    private transient int inFlight;
+
+    /**
+     * 正在退役/卸载中：置 true 后拒绝该玩家后续新消息，等待 {@link #inFlight} 归零后执行 {@link #onStop()}。
+     */
+    private transient boolean deactivating;
+
+    /**
+     * 退役排空信号（仅在 {@link #deactivating} 且 {@code inFlight > 0} 时按需创建，常态 null 零分配）。
+     */
+    private transient Promise<Void> drainPromise;
+
+    @SuppressWarnings("deprecation")
+    public void bindShard(PlayerShardActor shard, long activationToken, ContextInternal ctx, PlayerMailbox mailbox) {
+        this.shard = shard;
+        this.activationToken = activationToken;
+        this.actorCtx = ctx;
+        this.mailbox = mailbox;
+        this.slot = new ActorSlot(this, activationToken);
+        if (ctx != null) {
+            ctx.putLocal(ActorContext.SLOT_KEY, slot);
+        }
+    }
+
+    public void unbindShard() {
+        if (slot != null) {
+            slot.retire();
+            slot = null;
+        }
+        this.actorCtx = null;
+        this.mailbox = null;
+        this.shard = null;
+        this.activationToken = 0L;
+    }
+
+    public ContextInternal ctx() {
+        return actorCtx;
+    }
+
+    public PlayerMailbox mailbox() {
+        return mailbox;
+    }
+
+    /**
+     * 在当前玩家 Context 上注册一次性延迟任务，并在回调里丢掉上一代残留。
+     *
+     * @return 定时器 id；当前不能注册时返回 {@code -1}
+     */
+    public long schedule(long delayMs, TimerDefine timer, Runnable action) {
+        if (stopping || deactivating || shard == null || !shard.isRunning() || action == null) {
+            return -1L;
+        }
+        return TracedTimer.setDelay(delayMs, timer, roleId, id -> {
+            if (stopping || deactivating || slotRetired()) {
+                if (slotRetired()) {
+                    MetricsManager.increment(ActorMetric.MAILBOX_STALE_DROP);
+                }
+                return;
+            }
+            action.run();
+        });
+    }
+
+    private boolean slotRetired() {
+        return slot != null && (slot.actor() == null || slot.token() != activationToken);
+    }
+
+    public long activationToken() {
+        return activationToken;
+    }
+
+    public void enterMessage() {
+        this.inFlight++;
+    }
+
+    public void exitMessage() {
+        if (--this.inFlight <= 0) {
+            this.inFlight = 0;
+            Promise<Void> p = this.drainPromise;
+            if (p != null) {
+                this.drainPromise = null;
+                p.tryComplete();
+            }
+        }
+    }
+
+    public int inFlightCount() {
+        return inFlight;
+    }
+
+    public boolean isDeactivating() {
+        return deactivating;
+    }
+
+    public void beginDeactivate() {
+        this.deactivating = true;
+    }
+
+    public void abortDeactivate() {
+        this.deactivating = false;
+        this.stopping = false;
+    }
+
+    public Future<Void> drainFutureOrNull() {
+        if (inFlight <= 0) {
+            return null;
+        }
+        if (drainPromise == null) {
+            drainPromise = Promise.promise();
+        }
+        return drainPromise.future();
+    }
+
     public PlayerActor(long roleId) {
         this.roleId = roleId;
         this.dbRole = new DbRole(roleId);
     }
 
     public PlayerActor(long roleId, Account account) {
-        super();
         this.roleId = roleId;
         this.account = account;
         this.dbRole = new DbRole(roleId);
     }
 
-    @Override
-    public void start() throws Exception {
-        super.start();
+    /**
+     * 分片内激活生命周期钩子（替代原 {@code AbstractVerticle.start()}，在所属分片虚拟线程执行）。
+     */
+    public void onStart() {
+        stopping = false;
+        deactivating = false;
 
-        context.put(ActorMapKey.ACTOR_KEY, this);
-
-        // 登录装配：加载存档数据（initDoc 由 PlayerManagerComponent 在部署前注入）。
+        // 登录装配：加载存档数据（initDoc 由 PlayerManagerComponent 在激活前注入）。
         // 新角色（newRole）加载后触发创角逻辑。
         JsonObject doc = initDoc;
         if (doc != null) {
@@ -258,40 +414,39 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
         // initDoc 已消费，置空便于 GC
         initDoc = null;
 
-        // DB 节流定时器。回调在当前 Verticle 上下文执行。
-        syncTimerId = TracedTimer.setPeriodic(syncTickIntervalMs(),
-                TimerDefine.PlayerFlushDb, roleId, _ -> tickFlushDbDirty());
+        // 空闲/离线缓存玩家不再无条件注册 200ms 常驻周期定时器：
+        // 仅在 setDbDirty(true) 边沿按需挂载一次性延迟定时器（200ms 合并落盘），
+        // 消除万级缓存玩家空转唤醒 EventLoop → VirtualThread 的调度开销。
+        PlayerMemoryMetrics metrics = PlayerMemoryMetrics.getInstance();
+        if (metrics != null) {
+            metrics.report(this);
+        }
     }
 
-    @Override
-    public void stop() throws Exception {
-        // 停止同步定时器
-        if (syncTimerId != -1) {
-            vertx.cancelTimer(syncTimerId);
-            syncTimerId = -1;
-        }
+    /**
+     * 分片内卸载生命周期钩子（替代原 {@code AbstractVerticle.stop()}，在所属分片虚拟线程执行）。
+     */
+    public void onStop() {
+        stopping = true;
+        // 停止挂起的节流延迟定时器
+        cancelFlushTimer();
         // 最后一次 flush。Mongo 失败时把未确认增量同步写入本地 WAL，写不进去就让卸载失败。
         if (!saveNow()) {
             PlayerDataBackupManager backup = PlayerDataBackupManager.getInstance();
             boolean spilled = backup != null && pendingRetryUpdate != null
                     && backup.spillUnacked(roleId, pendingRetryUpdate, ownerEpoch);
             if (!spilled) {
+                stopping = false;
                 throw new IllegalStateException(
                         "即时存档失败且本地 WAL 未能收下未确认增量, roleId=" + roleId);
             }
             log.warn("即时存档失败，未确认增量已写入本地 WAL, roleId: {}", roleId);
         }
-        super.stop();
     }
 
     @Override
     public long getRoleId() {
         return roleId;
-    }
-
-    @Override
-    protected String uniqueAddress() {
-        return String.valueOf(roleId);
     }
 
     /**
@@ -477,23 +632,63 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
     }
 
     /**
-     * DB 节流定时 tick。有未落盘增量时写出，并按间隔采样内存。
+     * 按需挂载一次性 DB 节流延迟定时器（幂等：同一节流窗口内多次变脏只挂 1 个）。
      */
-    private void tickFlushDbDirty() {
-        if (++memoryReportCounter >= 150) {
-            memoryReportCounter = 0;
+    private void scheduleFlushTimer() {
+        if (syncTimerId != -1) {
+            return;
+        }
+        long timerId = schedule(syncTickIntervalMs(), TimerDefine.PlayerFlushDb, this::onFlushDelayTick);
+        if (timerId != -1L) {
+            syncTimerId = timerId;
+        }
+    }
+
+    /**
+     * 取消尚未触发的 DB 节流延迟定时器。
+     */
+    private void cancelFlushTimer() {
+        if (syncTimerId != -1) {
+            TracedTimer.cancel(syncTimerId);
+            syncTimerId = -1;
+        }
+    }
+
+    /** 仅供包内测试观测：当前是否挂载了待触发的延迟刷盘定时器。 */
+    boolean hasScheduledFlushTimer() {
+        return syncTimerId != -1;
+    }
+
+    /**
+     * DB 节流一次性延迟回调。消费当前脏数据并在仍需重试时自动续挂下一次延迟窗口；
+     * 落盘干净后不再占用任何定时器。
+     */
+    private void onFlushDelayTick() {
+        syncTimerId = -1;
+        if (stopping || deactivating) {
+            return;
+        }
+        enterMessage();
+        Object prevActor = ActorContext.bind(this);
+        try {
             PlayerMemoryMetrics metrics = PlayerMemoryMetrics.getInstance();
             if (metrics != null) {
                 metrics.report(this);
             }
-        }
-        if (!dbDirty) {
-            return;
-        }
-        try {
-            saveDataIncrementalAsync();
-        } catch (Exception e) {
-            log.error("DB 节流存档异常, roleId: {}, error: {}", roleId, e);
+            if (!dbDirty && pendingRetryUpdate == null) {
+                return;
+            }
+            try {
+                saveDataIncrementalAsync();
+            } catch (Exception e) {
+                log.error("DB 节流存档异常, roleId: {}, error: {}", roleId, e);
+            }
+            if (dbDirty || pendingRetryUpdate != null) {
+                scheduleFlushTimer();
+            }
+        } finally {
+            ActorContext.restore(prevActor);
+            exitMessage();
         }
     }
 

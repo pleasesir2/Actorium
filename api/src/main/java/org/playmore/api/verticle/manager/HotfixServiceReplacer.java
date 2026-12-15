@@ -7,6 +7,7 @@ import org.playmore.api.annotation.ExternalSubscribe;
 import org.playmore.api.annotation.Subscribe;
 import org.playmore.api.config.AppContext;
 import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.PlaymoreActor;
 import org.playmore.api.verticle.eventbus.ExternalEventConsumer;
 import org.playmore.api.verticle.eventbus.event.Address;
 import org.playmore.api.verticle.eventbus.event.InternalAddress;
@@ -105,7 +106,7 @@ public class HotfixServiceReplacer {
                 continue;
             }
 
-            Class<? extends BaseVerticle> verticleClass = es.verticle();
+            Class<? extends PlaymoreActor> verticleClass = es.verticle();
 
             // 提取事件地址：优先 dynamicEvent（全新事件），否则从 subscribe() 提取已有枚举
             List<Address> eventAddresses;

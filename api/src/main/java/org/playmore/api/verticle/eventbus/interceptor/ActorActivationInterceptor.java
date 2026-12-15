@@ -1,15 +1,21 @@
 package org.playmore.api.verticle.eventbus.interceptor;
 
+import io.vertx.core.AsyncResult;
+import io.vertx.core.Context;
+import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.DeliveryContext;
-import io.vertx.core.impl.ContextInternal;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.playmore.api.actor.ActorActivator;
 import org.playmore.api.actor.ActorActivatorRegistry;
-import org.playmore.common.metrics.MetricsManager;
 import org.playmore.api.util.VertxUtil;
+import org.playmore.api.verticle.eventbus.event.Address;
+import org.playmore.common.metrics.MetricsManager;
+
+import java.util.function.Supplier;
 
 /**
  * Actor 激活拦截器 —— 把「投递前确保目标 Actor 驻留」下沉到 EventBus 出站拦截器统一处理。
@@ -98,27 +104,120 @@ public final class ActorActivationInterceptor {
         }
 
         // 捕获发起上下文：激活完成后回到它调用 next()，保证后续拦截器/编解码运行在原上下文
-        ContextInternal origin = (ContextInternal) Vertx.currentContext();
+        Context origin = Vertx.currentContext();
         long startMs = System.currentTimeMillis();
         String address = ctx.message().address();
 
         activator.ensureActive(targetId, headers).onComplete(ar -> {
-            if (ar.failed()) {
-                MetricsManager.increment(METRIC_ACTIVATE_FAIL, "domain", domain, "reason", "error");
-                log.error("必达投递激活异常, domain: {}, target: {}, address: {}", domain, targetId, address, ar.cause());
-            } else if (!Boolean.TRUE.equals(ar.result())) {
-                MetricsManager.increment(METRIC_ACTIVATE_FAIL, "domain", domain, "reason", "absent");
-                log.warn("必达投递激活失败(存档缺失), domain: {}, target: {}, address: {}", domain, targetId, address);
-            } else {
-                long cost = System.currentTimeMillis() - startMs;
-                if (cost > 0) {
-                    // 命中活跃缓存时 ensureActive 同步返回，耗时 0，不记录以免污染分位数
-                    MetricsManager.cachedTimer(METRIC_ACTIVATE_LATENCY, "domain", domain)
-                            .record(cost, java.util.concurrent.TimeUnit.MILLISECONDS);
-                }
-            }
+            recordActivationOutcome(ar, domain, targetId, address, startMs);
             resume(origin, ctx);
         });
+    }
+
+    /**
+     * 发送侧直调必达激活（fire-and-forget）：仅由 {@link VertxUtil#sendEventMustDeliver} 显式触发，
+     * 避免对 100% 普通 EventBus 消息挂载全局 OutboundInterceptor。
+     * <p>
+     * <b>热路径优化</b>：目标 Actor 已在活跃缓存时 {@code ensureActive} 同步完成，
+     * 直接在当前线程内联执行 {@code delivery}（零回调分配、零 {@code runOnContext} 切换）；
+     * 冷启动异步加载时保留与拦截器完全一致的指标记录、原上下文恢复与失败仍投递语义。
+     */
+    public static void activateAndRun(Address domain, String targetId, MultiMap hints,
+                                      String realAddress, Runnable delivery) {
+        if (domain == null || targetId == null) {
+            log.warn("必达投递缺少激活域/目标, domain: {}, target: {}, address: {}",
+                    domain, targetId, realAddress);
+            delivery.run();
+            return;
+        }
+        String domainName = domain.name();
+        ActorActivator activator = ActorActivatorRegistry.lookup(domainName);
+        if (activator == null) {
+            delivery.run();
+            return;
+        }
+
+        long startMs = System.currentTimeMillis();
+        Future<Boolean> activeFuture = activator.ensureActive(targetId, hints);
+        if (activeFuture.isComplete()) {
+            recordActivationOutcome(activeFuture, domainName, targetId, realAddress, startMs);
+            delivery.run();
+            return;
+        }
+
+        Context origin = Vertx.currentContext();
+        activeFuture.onComplete(ar -> {
+            recordActivationOutcome(ar, domainName, targetId, realAddress, startMs);
+            runOnOriginContext(origin, delivery);
+        });
+    }
+
+    /**
+     * 发送侧直调必达激活（request/reply）：仅由 {@link VertxUtil#futureRequestEventMustDeliver} 显式触发。
+     * <p>
+     * <b>热路径优化</b>：命中活跃缓存（{@code activeFuture.isComplete()}）时直接同步返回
+     * {@code delivery.get()}，零额外 {@link Promise}、零 {@code runOnContext} 切换；
+     * 冷启动未命中时异步等待激活完成后在原 Context 发起真实请求并透传结果。
+     */
+    public static <T> Future<T> activateAndSupply(Address domain, String targetId, MultiMap hints,
+                                                  String realAddress, Supplier<Future<T>> delivery) {
+        if (domain == null || targetId == null) {
+            log.warn("必达请求缺少激活域/目标, domain: {}, target: {}, address: {}",
+                    domain, targetId, realAddress);
+            return delivery.get();
+        }
+        String domainName = domain.name();
+        ActorActivator activator = ActorActivatorRegistry.lookup(domainName);
+        if (activator == null) {
+            return delivery.get();
+        }
+
+        long startMs = System.currentTimeMillis();
+        Future<Boolean> activeFuture = activator.ensureActive(targetId, hints);
+        if (activeFuture.isComplete()) {
+            recordActivationOutcome(activeFuture, domainName, targetId, realAddress, startMs);
+            return delivery.get();
+        }
+
+        Context origin = Vertx.currentContext();
+        Promise<T> promise = Promise.promise();
+        activeFuture.onComplete(ar -> {
+            recordActivationOutcome(ar, domainName, targetId, realAddress, startMs);
+            runOnOriginContext(origin, () -> {
+                try {
+                    delivery.get().onComplete(promise);
+                } catch (Throwable t) {
+                    promise.tryFail(t);
+                }
+            });
+        });
+        return promise.future();
+    }
+
+    private static void recordActivationOutcome(AsyncResult<Boolean> ar, String domain,
+                                                String targetId, String address, long startMs) {
+        if (ar.failed()) {
+            MetricsManager.increment(METRIC_ACTIVATE_FAIL, "domain", domain, "reason", "error");
+            log.error("必达投递激活异常, domain: {}, target: {}, address: {}", domain, targetId, address, ar.cause());
+        } else if (!Boolean.TRUE.equals(ar.result())) {
+            MetricsManager.increment(METRIC_ACTIVATE_FAIL, "domain", domain, "reason", "absent");
+            log.warn("必达投递激活失败(存档缺失), domain: {}, target: {}, address: {}", domain, targetId, address);
+        } else {
+            long cost = System.currentTimeMillis() - startMs;
+            if (cost > 0) {
+                // 命中活跃缓存时 ensureActive 同步返回，耗时 0，不记录以免污染分位数
+                MetricsManager.cachedTimer(METRIC_ACTIVATE_LATENCY, "domain", domain)
+                        .record(cost, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    private static void runOnOriginContext(Context origin, Runnable action) {
+        if (origin == null) {
+            action.run();
+            return;
+        }
+        origin.runOnContext(v -> action.run());
     }
 
     /**
@@ -128,11 +227,7 @@ public final class ActorActivationInterceptor {
      * 拦截器与消息投递跑在非预期线程上；回到原 Context 既保证线程语义，也提供 happens-before。
      * 无原上下文（纯外部线程发起）时只能就地推进。
      */
-    private static void resume(ContextInternal origin, DeliveryContext<Object> ctx) {
-        if (origin == null) {
-            ctx.next();
-            return;
-        }
-        origin.runOnContext(v -> ctx.next());
+    private static void resume(Context origin, DeliveryContext<Object> ctx) {
+        runOnOriginContext(origin, ctx::next);
     }
 }

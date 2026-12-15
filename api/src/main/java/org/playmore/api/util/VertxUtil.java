@@ -4,19 +4,31 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
 import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.eventbus.DeliveryOptions;
+import io.vertx.core.eventbus.ReplyException;
+import io.vertx.core.eventbus.ReplyFailure;
+import io.vertx.core.impl.ContextInternal;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.playmore.api.exception.GameError;
 import org.playmore.api.exception.GameException;
 import org.playmore.api.lock.LockHeaderCodec;
+import org.playmore.api.verticle.ActorContext;
 import org.playmore.api.verticle.codec.InJvmMessageCodec;
 import org.playmore.api.verticle.eventbus.ActorMapKey;
+import org.playmore.api.verticle.eventbus.EventBusShardRegistry;
+import org.playmore.api.verticle.eventbus.InternalEventEnvelope;
+import org.playmore.api.verticle.eventbus.LocalDeliveryRegistry;
 import org.playmore.api.verticle.eventbus.event.Address;
 import org.playmore.api.verticle.eventbus.event.InternalAddress;
+import org.playmore.api.verticle.eventbus.interceptor.ActorActivationInterceptor;
+import org.playmore.common.lock.LockContexts;
+import org.playmore.common.lock.LockPropagation;
 import org.playmore.common.transport.grpc.provider.ProviderFutureProxyFactory;
+import org.playmore.common.transport.grpc.tracing.ContextSnapshot;
 import org.playmore.common.transport.grpc.tracing.OTelInitializer;
 import org.playmore.common.util.MdcUtil;
 import org.playmore.common.util.PmFuture;
@@ -54,16 +66,35 @@ public class VertxUtil {
      * @param <T> Actor 类型（调用方负责确保类型正确）
      * @return 当前上下文中的 Actor 实例，如果不在 Actor 上下文中则返回 null
      */
-    public static <T> T actor() throws NullPointerException {
-        var ctx = Vertx.currentContext();
-        // 非 Vert.x Context 线程（如单测主线程）：按 javadoc 契约返回 null，由调用方自行降级
-        // （assert 会在开启 -ea 的 surefire 下抛 AssertionError，破坏「返回 null」契约）
-        if (ctx == null) {
-            throw new GameException(GameError.ACTOR_NOT_FOUND, Vertx.currentContext().deploymentID());
+    /**
+     * 获取当前上下文绑定的 Actor 实例，未绑定返回 {@code null}。
+     * <p>
+     * 优先读 {@link ActorContext}（分片玩家 duplicate 上的实体 Actor）。
+     * 未绑定时回退 Vert.x Context：先 {@code getLocal}，再 {@code get}。
+     * 单实体 Verticle 必须用 {@code context.put} 写入；EventBus 在 duplicate 上投递，看不见 root 的 {@code putLocal}。
+     */
+    @SuppressWarnings({"unchecked", "deprecation"})
+    public static <T> T actorOrNull() {
+        Object bound = ActorContext.current();
+        if (bound != null) {
+            return (T) bound;
         }
-        T actor = ctx.get(ActorMapKey.ACTOR_KEY);
+        var ctx = Vertx.currentContext();
+        if (ctx == null) {
+            return null;
+        }
+        Object legacy = ctx.getLocal(ActorMapKey.ACTOR_KEY);
+        if (legacy == null) {
+            legacy = ctx.get(ActorMapKey.ACTOR_KEY);
+        }
+        return (T) legacy;
+    }
+
+    public static <T> T actor() {
+        T actor = actorOrNull();
         if (actor == null) {
-            throw new GameException(GameError.ACTOR_NOT_FOUND, Vertx.currentContext().deploymentID());
+            var ctx = Vertx.currentContext();
+            throw new GameException(GameError.ACTOR_NOT_FOUND, ctx == null ? "null-context" : ctx.deploymentID());
         }
         return actor;
     }
@@ -176,6 +207,7 @@ public class VertxUtil {
      */
     public static void publishEvent(Address address, Object message, String... params) {
         if (address instanceof InternalAddress ia) {
+            rejectShardedPublish(ia.internalEventAddress(), address);
             publishInternalEvent(ia.internalEventAddress(), address, message);
             return;
         }
@@ -304,53 +336,63 @@ public class VertxUtil {
     }
 
     /**
-     * request/reply 专用：私有 headers + 可选 x-lock-ref。不进 send/publish 默认路径。
+     * request/reply 专用：仅在存在链路或锁上下文时才分配 headers，否则直接复用共享 {@link #buildOptions()}。
      */
     private static DeliveryOptions buildRequestOptionsWithTrace() {
-        MultiMap headers = MultiMap.caseInsensitiveMultiMap();
-        injectTraceContext(headers);
-        DeliveryOptions options = buildOptions(headers);
-        LockHeaderCodec.inject(options);
+        return buildRequestOptionsWithTrace(DEFAULT_SEND_TIMEOUT_MS);
+    }
+
+    private static DeliveryOptions buildRequestOptionsWithTrace(long sendTimeoutMs) {
+        boolean hasLock = hasOutgoingLockContext();
+        MultiMap headers = createTraceHeadersIfPresent();
+        if (headers == null && !hasLock) {
+            return sendTimeoutMs == DEFAULT_SEND_TIMEOUT_MS ? buildOptions() : buildMustDeliverOptions(sendTimeoutMs);
+        }
+        MultiMap effectiveHeaders = headers != null ? headers : MultiMap.caseInsensitiveMultiMap();
+        DeliveryOptions options = buildOptions(effectiveHeaders, sendTimeoutMs);
+        if (hasLock) {
+            LockHeaderCodec.inject(options);
+        }
         return options;
     }
 
     /**
-     * 构建携带 traceId 的 DeliveryOptions
-     * <p>
-     * 从当前 MDC 获取 traceId，写入 EventBus Headers。
-     * 用于 gRPC 线程向 Verticle 线程投递消息时传播链路追踪上下文。
+     * 构建携带 traceId 的 DeliveryOptions（无活跃链路时直接复用共享 {@link #buildOptions()}，零分配）。
      *
      * @return 携带 traceId headers 的 DeliveryOptions
      */
     private static DeliveryOptions buildOptionsWithTrace() {
-        MultiMap headers = MultiMap.caseInsensitiveMultiMap();
-        injectTraceContext(headers);
-        return headers.isEmpty() ? buildOptions() : buildOptions(headers);
+        MultiMap headers = createTraceHeadersIfPresent();
+        return headers == null ? buildOptions() : buildOptions(headers);
     }
 
     /**
-     * 向 EventBus headers 注入链路追踪上下文（traceId + W3C traceparent）
-     * <p>
-     * 两层传播，消费端按需取用：
-     * <ul>
-     *   <li>{@code traceId}：从 MDC 获取，供消费端日志关联（兼容既有逻辑）；</li>
-     *   <li>{@code traceparent}：从当前 OTel Context 经<b>全局 Propagator</b>
-     *       （Agent 统一配置，默认 W3C）注入完整上下文（traceId + spanId + 采样标记），
-     *       消费端以此恢复父链路，使事件挂到上游 trace 下而不是成为独立根。</li>
-     * </ul>
-     * OTel 上下文查找顺序：{@code Context.current()}（当前线程已激活，如 TracedTimer /
-     * HTTP SERVER span / gRPC SERVER span 内）→ gRPC 入站存入的 Vert.x context local
-     * （{@link ProviderFutureProxyFactory#currentOtelContext()}）。
-     *
-     * @param headers 本次投递私有的 headers（就地追加）
+     * 仅当存在活跃 MDC traceId 或有效 OTel Span 时才创建并填充 headers；否则返回 null（零 MultiMap 分配）。
      */
-    private static void injectTraceContext(MultiMap headers) {
+    private static MultiMap createTraceHeadersIfPresent() {
         String traceId = MdcUtil.currentTraceId();
-        if (traceId != null && !traceId.isEmpty()) {
+        boolean hasTraceId = traceId != null && !traceId.isEmpty();
+        Context otelCtx = resolveActiveOtelContext();
+        if (!hasTraceId && otelCtx == null) {
+            return null;
+        }
+        MultiMap headers = MultiMap.caseInsensitiveMultiMap();
+        if (hasTraceId) {
             headers.add(HEADER_TRACE_ID, traceId);
         }
+        if (otelCtx != null) {
+            OTelInitializer.propagator().inject(otelCtx, headers, (h, key, values) -> {
+                if (h != null) {
+                    h.add(key, values);
+                }
+            });
+        }
+        return headers;
+    }
+
+    private static Context resolveActiveOtelContext() {
         if (!OTelInitializer.isEnabled()) {
-            return;
+            return null;
         }
         Context ctx = Context.current();
         if (!Span.fromContext(ctx).getSpanContext().isValid()) {
@@ -360,7 +402,46 @@ public class VertxUtil {
                 ctx = grpcCtx;
             }
         }
-        if (Span.fromContext(ctx).getSpanContext().isValid()) {
+        return Span.fromContext(ctx).getSpanContext().isValid() ? ctx : null;
+    }
+
+    private static boolean hasOutgoingLockContext() {
+        return LockContexts.current() != null || LockContexts.hintFromCurrentLineage() != null;
+    }
+
+    /**
+     * 捕获进程内归并事件信封（零 MultiMap / 零 W3C 编码 / 零 LockHeaderCodec 表写入）。
+     */
+    private static InternalEventEnvelope wrapInternal(Address eventAddress, Object payload,
+                                                      String targetId, boolean propagateLock) {
+        ContextSnapshot snapshot = ContextSnapshot.capture();
+        if (snapshot.hasLock()) {
+            snapshot = snapshot.withLock(null);
+        }
+        LockPropagation lockProp = null;
+        if (propagateLock) {
+            lockProp = LockContexts.current();
+            if (lockProp == null) {
+                lockProp = LockContexts.hintFromCurrentLineage();
+            }
+        }
+        return new InternalEventEnvelope(eventAddress, payload, targetId, snapshot, lockProp);
+    }
+
+    /**
+     * 向 EventBus headers 注入链路追踪上下文（traceId + W3C traceparent）
+     * <p>
+     * 供需要保留 header 协议的兼容路径（如 {@link #buildInternalEventOptions}）使用。
+     *
+     * @param headers 本次投递私有的 headers（就地追加）
+     */
+    private static void injectTraceContext(MultiMap headers) {
+        String traceId = MdcUtil.currentTraceId();
+        if (traceId != null && !traceId.isEmpty()) {
+            headers.add(HEADER_TRACE_ID, traceId);
+        }
+        Context ctx = resolveActiveOtelContext();
+        if (ctx != null) {
             // 统一走全局 Propagator（Agent 可统一扩展 baggage 等传播器，勿直接 new W3C 实例）
             OTelInitializer.propagator().inject(ctx, headers, (h, key, values) -> {
                 if (h != null) {
@@ -370,13 +451,14 @@ public class VertxUtil {
         }
     }
 
-    // ==================== 必达投递（mustDeliver：框架层自动确保目标 Actor 驻留） ====================
+    // ==================== 必达投递（mustDeliver：发送侧显式确保目标 Actor 驻留） ====================
 
     /**
      * 点对点发送（必达，泛化主签名）：投递前确保目标 Actor 驻留。
      * <p>
-     * 「确保驻留」由 {@link org.playmore.api.verticle.eventbus.interceptor.ActorActivationInterceptor}
-     * 统一完成 —— 本方法只负责在消息头打上必达标记 + 激活域 + 激活目标。
+     * 「确保驻留」在发送入口直接经 {@link ActorActivationInterceptor#activateAndRun}
+     * 按需触发（不挂载全局 EventBus OutboundInterceptor，避免普通消息承受拦截开销）：
+     * 命中活跃缓存时同步零分配直投；未命中时先加载部署目标 Actor 再投递。
      * <p>
      * <b>域自动推导</b>：{@code address} 是 {@link InternalAddress} 时，
      * 激活域 = {@code internalEventAddress()}（Actor 家族归并入口，正好当注册表 key），
@@ -394,16 +476,24 @@ public class VertxUtil {
      */
     public static void sendEventMustDeliver(Address address, String targetId, Object message, MultiMap hints) {
         if (address instanceof InternalAddress ia) {
-            checkInternalAddress(ia.internalEventAddress(), address, targetId);
-            DeliveryOptions options = buildInternalEventOptions(address, DEFAULT_SEND_TIMEOUT_MS);
-            applyMustDeliver(options, ia.internalEventAddress(), targetId, hints);
-            vertx.eventBus().send(buildAddress(ia.internalEventAddress().getAddress(), targetId), message, options);
+            Address domain = ia.internalEventAddress();
+            checkInternalAddress(domain, address, targetId);
+            String routeSuffix = EventBusShardRegistry.resolveSuffix(domain, targetId);
+            String realAddress = buildAddress(domain.getAddress(), routeSuffix);
+            // 必须在调用线程同步捕获链路上下文（激活走异步回调时会脱离当前 ThreadLocal）
+            InternalEventEnvelope envelope = wrapInternal(address, message, targetId, false);
+            ActorActivationInterceptor.activateAndRun(domain, targetId, hints, realAddress, () -> {
+                if (!tryLocalSend(domain, envelope)) {
+                    vertx.eventBus().send(realAddress, envelope, buildOptions());
+                }
+            });
             return;
         }
         checkInternalAddress(address, null, targetId);
+        String realAddress = buildAddress(address.getAddress(), targetId);
         DeliveryOptions options = buildOptionsWithTrace();
-        applyMustDeliver(options, address, targetId, hints);
-        vertx.eventBus().send(buildAddress(address.getAddress(), targetId), message, options);
+        ActorActivationInterceptor.activateAndRun(address, targetId, hints, realAddress,
+                () -> vertx.eventBus().send(realAddress, message, options));
     }
 
     // ==================== 内部事件 Headers 常量 ====================
@@ -421,50 +511,22 @@ public class VertxUtil {
     @SuppressWarnings("unchecked")
     public static <T> Future<T> futureRequestEventMustDeliver(Address address, String targetId, Object message,
                                                               MultiMap hints) {
-        String realAddress;
-        DeliveryOptions options;
-        Address domain;
         if (address instanceof InternalAddress ia) {
-            checkInternalAddress(ia.internalEventAddress(), address, targetId);
-            options = buildInternalEventOptions(address, MUST_DELIVER_TIMEOUT_MS);
-            realAddress = buildAddress(ia.internalEventAddress().getAddress(), targetId);
-            domain = ia.internalEventAddress();
-        } else {
-            checkInternalAddress(address, null, targetId);
-            options = buildOptions(traceHeaders()).setSendTimeout(MUST_DELIVER_TIMEOUT_MS);
-            realAddress = buildAddress(address.getAddress(), targetId);
-            domain = address;
+            Address domain = ia.internalEventAddress();
+            checkInternalAddress(domain, address, targetId);
+            String routeSuffix = EventBusShardRegistry.resolveSuffix(domain, targetId);
+            String realAddress = buildAddress(domain.getAddress(), routeSuffix);
+            // 在调用线程同步捕获链路与锁上下文，跨异步激活边界不丢失
+            InternalEventEnvelope envelope = wrapInternal(address, message, targetId, true);
+            return ActorActivationInterceptor.activateAndSupply(domain, targetId, hints, realAddress,
+                    () -> deliverInternal(domain, envelope, MUST_DELIVER_TIMEOUT_MS));
         }
-        applyMustDeliver(options, domain, targetId, hints);
-        LockHeaderCodec.inject(options);
-        return vertx.eventBus().request(realAddress, message, options)
-                .map(msg -> (T) msg.body());
-    }
-
-    /**
-     * 在 DeliveryOptions 上打必达标记（泛化：激活域 + 激活目标 + 激活上下文 hints）。
-     * <p>
-     * headers 由 {@code buildInternalEventOptions} / {@code buildOptions(MultiMap)} 创建，
-     * 都是本次调用私有的 MultiMap，就地追加安全；但 {@link #buildOptions()} 返回的是共享缓存实例，
-     * 因此必达路径不能复用它（上面各分支均已显式构造带 headers 的 options）。
-     */
-    private static void applyMustDeliver(DeliveryOptions options, Address domain, String targetId, MultiMap hints) {
-        MultiMap headers = options.getHeaders();
-        headers.set(HEADER_MUST_DELIVER, MUST_DELIVER_ON);
-        headers.set(HEADER_ACTIVATION_DOMAIN, domain.name());
-        headers.set(HEADER_ACTIVATION_TARGET, targetId);
-        if (hints != null) {
-            headers.addAll(hints);
-        }
-    }
-
-    /**
-     * 构建仅含 traceId 的 headers（必达路径需要一个可追加的私有 MultiMap）。
-     */
-    private static MultiMap traceHeaders() {
-        MultiMap headers = MultiMap.caseInsensitiveMultiMap();
-        injectTraceContext(headers);
-        return headers;
+        checkInternalAddress(address, null, targetId);
+        String realAddress = buildAddress(address.getAddress(), targetId);
+        DeliveryOptions options = buildRequestOptionsWithTrace(MUST_DELIVER_TIMEOUT_MS);
+        return ActorActivationInterceptor.activateAndSupply(address, targetId, hints, realAddress,
+                () -> vertx.eventBus().request(realAddress, message, options)
+                        .map(msg -> (T) msg.body()));
     }
 
     // ==================== 内部事件 Headers 常量 ====================
@@ -536,6 +598,11 @@ public class VertxUtil {
     private static volatile DeliveryOptions CACHED_OPTIONS;
 
     /**
+     * 必达 request 专用的 DeliveryOptions（8s 超时，不可变复用，零分配）
+     */
+    private static volatile DeliveryOptions CACHED_MUST_DELIVER_OPTIONS;
+
+    /**
      * 构建发布eventbus事件选项
      * <p>
      * 使用缓存的不可变实例，避免高频场景下反复创建 DeliveryOptions 对象
@@ -548,7 +615,7 @@ public class VertxUtil {
             synchronized (VertxUtil.class) {
                 options = CACHED_OPTIONS;
                 if (options == null) {
-                    options = new DeliveryOptions().setSendTimeout(3000);
+                    options = new DeliveryOptions().setSendTimeout(DEFAULT_SEND_TIMEOUT_MS);
                     // 本地模式：直接使用内存引用，零拷贝
                     options.setCodecName(InJvmMessageCodec.CODEC_NAME);
                     CACHED_OPTIONS = options;
@@ -556,6 +623,30 @@ public class VertxUtil {
             }
         }
         return options;
+    }
+
+    private static DeliveryOptions buildMustDeliverOptions() {
+        DeliveryOptions options = CACHED_MUST_DELIVER_OPTIONS;
+        if (options == null) {
+            synchronized (VertxUtil.class) {
+                options = CACHED_MUST_DELIVER_OPTIONS;
+                if (options == null) {
+                    options = new DeliveryOptions().setSendTimeout(MUST_DELIVER_TIMEOUT_MS);
+                    options.setCodecName(InJvmMessageCodec.CODEC_NAME);
+                    CACHED_MUST_DELIVER_OPTIONS = options;
+                }
+            }
+        }
+        return options;
+    }
+
+    private static DeliveryOptions buildMustDeliverOptions(long sendTimeoutMs) {
+        if (sendTimeoutMs == MUST_DELIVER_TIMEOUT_MS) {
+            return buildMustDeliverOptions();
+        }
+        return new DeliveryOptions()
+                .setSendTimeout(sendTimeoutMs)
+                .setCodecName(InJvmMessageCodec.CODEC_NAME);
     }
 
     /**
@@ -631,19 +722,95 @@ public class VertxUtil {
      */
     static void sendInternalEvent(Address internalAddress, Address eventAddress, Object payload, String targetIds) {
         checkInternalAddress(internalAddress, eventAddress, targetIds);
-        DeliveryOptions options = buildInternalEventOptions(eventAddress);
-        String realAddress = buildAddress(internalAddress.getAddress(), targetIds);
-        vertx.eventBus().send(realAddress, payload, options);
+        InternalEventEnvelope envelope = wrapInternal(eventAddress, payload, targetIds, false);
+        if (tryLocalSend(internalAddress, envelope)) {
+            return;
+        }
+        String routeSuffix = EventBusShardRegistry.resolveSuffix(internalAddress, targetIds);
+        String realAddress = buildAddress(internalAddress.getAddress(), routeSuffix);
+        vertx.eventBus().send(realAddress, envelope, buildOptions());
     }
 
     @SuppressWarnings("unchecked")
     static <T> Future<T> futureInternalEvent(Address internalAddress, Address eventAddress, Object payload, String targetIds) {
         checkInternalAddress(internalAddress, eventAddress, targetIds);
-        DeliveryOptions options = buildInternalEventOptions(eventAddress);
-        LockHeaderCodec.inject(options);
-        String realAddress = buildAddress(internalAddress.getAddress(), targetIds);
-        return vertx.eventBus().request(realAddress, payload, options)
+        InternalEventEnvelope envelope = wrapInternal(eventAddress, payload, targetIds, true);
+        return deliverInternal(internalAddress, envelope, DEFAULT_SEND_TIMEOUT_MS);
+    }
+
+    /**
+     * 先按域直投到本进程邮箱。应答 Promise 绑在调用方 Context 上，
+     * 后续 {@code map}/{@code onSuccess} 不会跑到目标玩家的线程。
+     * 直投未命中时回退 EventBus，超时文案与 EventBus 对齐。
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> Future<T> deliverInternal(Address domain, InternalEventEnvelope envelope, long timeoutMs) {
+        Future<T> local = tryLocalRequest(domain, envelope, timeoutMs);
+        if (local != null) {
+            return local;
+        }
+        String routeSuffix = EventBusShardRegistry.resolveSuffix(domain, envelope.targetId());
+        String realAddress = buildAddress(domain.getAddress(), routeSuffix);
+        DeliveryOptions options = timeoutMs == DEFAULT_SEND_TIMEOUT_MS
+                ? buildOptions()
+                : buildMustDeliverOptions(timeoutMs);
+        return vertx.eventBus().request(realAddress, envelope, options)
                 .map(r -> (T) r.body());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> Future<T> tryLocalRequest(Address domain, InternalEventEnvelope envelope, long timeoutMs) {
+        LocalDeliveryRegistry.LocalDeliverer deliverer = LocalDeliveryRegistry.lookup(domain);
+        if (deliverer == null) {
+            return null;
+        }
+        ContextInternal caller = (ContextInternal) vertx.getOrCreateContext();
+        Promise<Object> promise = caller.promise();
+        LocalDeliveryRegistry.Result result = deliverer.deliver(envelope.targetId(), envelope, promise);
+        if (result == LocalDeliveryRegistry.Result.FALLBACK) {
+            return null;
+        }
+        if (result == LocalDeliveryRegistry.Result.ACCEPTED) {
+            armReplyTimeout(promise, timeoutMs);
+            return promise.future().map(body -> (T) body);
+        }
+        promise.tryFail(toDeliveryException(result, envelope));
+        return promise.future().map(body -> (T) body);
+    }
+
+    /**
+     * @return {@code true} 表示本进程已经处理（含拒绝），不能再发到 EventBus
+     */
+    private static boolean tryLocalSend(Address domain, InternalEventEnvelope envelope) {
+        LocalDeliveryRegistry.LocalDeliverer deliverer = LocalDeliveryRegistry.lookup(domain);
+        if (deliverer == null) {
+            return false;
+        }
+        return deliverer.deliver(envelope.targetId(), envelope, null) != LocalDeliveryRegistry.Result.FALLBACK;
+    }
+
+    private static ReplyException toDeliveryException(LocalDeliveryRegistry.Result result, InternalEventEnvelope envelope) {
+        if (result == LocalDeliveryRegistry.Result.OVERFLOW) {
+            return new ReplyException(ReplyFailure.RECIPIENT_FAILURE, 503,
+                    "player mailbox overflow: target=" + envelope.targetId());
+        }
+        return new ReplyException(ReplyFailure.NO_HANDLERS,
+                "PlayerActor not active: target=" + envelope.targetId());
+    }
+
+    /**
+     * 本地直投的应答超时。不走 EventBus，因此没有 {@code DeliveryOptions.sendTimeout}，
+     * 由 {@link ReplyTimeoutWheel} 用一条 100ms 时间轮代替逐次 {@code setTimer}。
+     */
+    private static void armReplyTimeout(Promise<Object> promise, long timeoutMs) {
+        ReplyTimeoutWheel.schedule(vertx, promise, timeoutMs);
+    }
+
+    private static void rejectShardedPublish(Address domain, Address address) {
+        if (EventBusShardRegistry.isSharded(domain) || LocalDeliveryRegistry.lookup(domain) != null) {
+            throw new IllegalStateException("分片托管域禁止 publish（没有 consumer 会静默丢失），"
+                    + "请改用 PlayerManagerComponent.broadcastToOnline/broadcastToOnlinePaced: " + address);
+        }
     }
 
     /**
@@ -659,11 +826,7 @@ public class VertxUtil {
      */
     @SuppressWarnings("unchecked")
     static <T> T requestInternalEvent(Address internalAddress, Address eventAddress, Object payload, String targetIds) {
-        checkInternalAddress(internalAddress, eventAddress, targetIds);
-        DeliveryOptions options = buildInternalEventOptions(eventAddress);
-        LockHeaderCodec.inject(options);
-        String realAddress = buildAddress(internalAddress.getAddress(), targetIds);
-        Object rs = PmFuture.await(vertx.eventBus().request(realAddress, payload, options)).body();
+        Object rs = PmFuture.await(futureInternalEvent(internalAddress, eventAddress, payload, targetIds));
         handleInThrowable(rs);
         return (T) rs;
     }
@@ -694,8 +857,9 @@ public class VertxUtil {
      * @param payload         事件消息体
      */
     static void publishInternalEvent(Address internalAddress, Address eventAddress, Object payload) {
-        DeliveryOptions options = buildInternalEventOptions(eventAddress);
-        vertx.eventBus().publish(internalAddress.getAddress(), payload, options);
+        rejectShardedPublish(internalAddress, eventAddress);
+        InternalEventEnvelope envelope = wrapInternal(eventAddress, payload, null, false);
+        vertx.eventBus().publish(internalAddress.getAddress(), envelope, buildOptions());
     }
 
     /**
@@ -714,6 +878,25 @@ public class VertxUtil {
     }
 
     /**
+     * 单参数热路径（避免 varargs 数组分配，纯数字/小写字符串免 {@code toLowerCase} 分配）。
+     */
+    public static String buildAddress(Address address, String param) {
+        return buildAddress(address.getAddress(), param);
+    }
+
+    /**
+     * 单参数热路径（避免 varargs 数组分配，纯数字/小写字符串免 {@code toLowerCase} 分配）。
+     */
+    public static String buildAddress(String address, String param) {
+        if (param == null || param.isEmpty()) {
+            return address;
+        }
+        String normalized = lowerCaseIfNeeded(param);
+        StringBuilder sb = new StringBuilder(address.length() + 1 + normalized.length());
+        return sb.append(address).append('_').append(normalized).toString();
+    }
+
+    /**
      * 构建eventbus地址
      *
      * @param address 地址
@@ -724,8 +907,8 @@ public class VertxUtil {
         if (params == null || params.length == 0) {
             return address.getAddress();
         }
-        if (params.length == 1 && StringUtils.isEmpty(params[0])) {
-            return address.getAddress();
+        if (params.length == 1) {
+            return buildAddress(address.getAddress(), params[0]);
         }
 
         String base = address.getAddress();
@@ -733,7 +916,7 @@ public class VertxUtil {
         StringBuilder sb = new StringBuilder(base.length() + params.length * 20);
         sb.append(base);
         for (String param : params) {
-            sb.append('_').append(param.toLowerCase(Locale.ROOT));
+            sb.append('_').append(lowerCaseIfNeeded(param));
         }
         return sb.toString();
     }
@@ -750,17 +933,31 @@ public class VertxUtil {
         if (params == null || params.length == 0) {
             return address;
         }
-        if (params.length == 1 && StringUtils.isEmpty(params[0])) {
-            return address;
+        if (params.length == 1) {
+            return buildAddress(address, params[0]);
         }
 
         // 预估容量：基础地址 + 每个参数平均 20 字符 + 分隔符
         StringBuilder sb = new StringBuilder(address.length() + params.length * 20);
         sb.append(address);
         for (String param : params) {
-            sb.append('_').append(param.toLowerCase(Locale.ROOT));
+            sb.append('_').append(lowerCaseIfNeeded(param));
         }
         return sb.toString();
+    }
+
+    /**
+     * 仅在包含大写字母或非 ASCII 字符时才调用 {@code toLowerCase(Locale.ROOT)}，
+     * 对 roleId 数字串等常见热路径零额外字符串分配。
+     */
+    private static String lowerCaseIfNeeded(String value) {
+        for (int i = 0, len = value.length(); i < len; i++) {
+            char c = value.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || c > 0x7F) {
+                return value.toLowerCase(Locale.ROOT);
+            }
+        }
+        return value;
     }
 
 

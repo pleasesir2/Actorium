@@ -279,22 +279,27 @@ public class SubscribeCodegenProcessorTest {
             }
             """;
 
+    private static final String STUB_PLAYMORE_ACTOR = """
+            package org.playmore.api.verticle;
+            public interface PlaymoreActor { }
+            """;
+
     private static final String STUB_EXTERNAL_SUBSCRIBE = """
             package org.playmore.api.annotation;
-            import org.playmore.api.verticle.BaseVerticle;
+            import org.playmore.api.verticle.PlaymoreActor;
             import java.lang.annotation.*;
             @Documented
             @Retention(RetentionPolicy.RUNTIME)
             @Target(ElementType.METHOD)
             public @interface ExternalSubscribe {
-                Class<? extends BaseVerticle> verticle();
+                Class<? extends PlaymoreActor> verticle();
                 Subscribe subscribe() default @Subscribe;
             }
             """;
 
     private static final String STUB_BASE_VERTICLE = """
             package org.playmore.api.verticle;
-            public class BaseVerticle {
+            public class BaseVerticle implements PlaymoreActor {
                 public enum RouteMiss { MISSING }
                 public void register(Object address, String name, java.util.function.Consumer<Object> consumer) { }
                 public void register(Object address, String name, java.util.function.Function<Object, Object> function) { }
@@ -372,6 +377,7 @@ public class SubscribeCodegenProcessorTest {
         stubs.put("org.playmore.api.verticle.eventbus.event.impl.NoEntryEvent", STUB_NO_ENTRY_EVENT);
         stubs.put("org.playmore.api.annotation.Subscribe", STUB_SUBSCRIBE);
         stubs.put("org.playmore.api.annotation.ExternalSubscribe", STUB_EXTERNAL_SUBSCRIBE);
+        stubs.put("org.playmore.api.verticle.PlaymoreActor", STUB_PLAYMORE_ACTOR);
         stubs.put("org.playmore.api.verticle.BaseVerticle", STUB_BASE_VERTICLE);
         stubs.put("org.playmore.api.verticle.eventbus.SubscribeDispatcher", STUB_SUBSCRIBE_DISPATCHER);
         stubs.put("org.playmore.api.config.AppContext", STUB_APP_CONTEXT);
@@ -693,5 +699,52 @@ public class SubscribeCodegenProcessorTest {
                 """);
         compile(sources);
         assertErrorContains("未标注 @InternalEntry");
+    }
+
+    @Test
+    public void shardedPlaymoreActorSupportsInternalAndRejectsBroadcast() {
+        // 1) 正例：分片托管的非 BaseVerticle PlaymoreActor 订阅 InternalAddress 编译通过
+        Map<String, String> okSources = baseStubs();
+        okSources.put("fixture.ShardedPlayer", """
+                package fixture;
+                import org.playmore.api.verticle.PlaymoreActor;
+                public class ShardedPlayer implements PlaymoreActor { }
+                """);
+        okSources.put("fixture.ShardedService", """
+                package fixture;
+                import org.playmore.api.annotation.ExternalSubscribe;
+                import org.playmore.api.annotation.Subscribe;
+                import org.playmore.api.verticle.eventbus.event.impl.FixtureEvent;
+                public class ShardedService {
+                    @ExternalSubscribe(verticle = ShardedPlayer.class, subscribe = @Subscribe(fixtureEvent = FixtureEvent.STRING))
+                    public String onMsg(String s) { return s; }
+                }
+                """);
+        compile(okSources);
+        assertNoError();
+        String dispatcherSrc = generatedSource("fixture.ShardedPlayer$$SubscribeDispatcher");
+        assertTrue(dispatcherSrc.contains("markExternalInitialized(ShardedPlayer.class)"));
+
+        // 2) 反例：分片托管的非 BaseVerticle PlaymoreActor 禁止订阅 BroadcastAddress
+        setUp();
+        Map<String, String> badSources = baseStubs();
+        badSources.put("fixture.ShardedPlayer", """
+                package fixture;
+                import org.playmore.api.verticle.PlaymoreActor;
+                public class ShardedPlayer implements PlaymoreActor { }
+                """);
+        badSources.put("fixture.BadBroadcastService", """
+                package fixture;
+                import org.playmore.api.annotation.ExternalSubscribe;
+                import org.playmore.api.annotation.Subscribe;
+                import org.playmore.api.verticle.eventbus.event.impl.BroadcastFixtureEvent;
+                public class BadBroadcastService {
+                    @ExternalSubscribe(verticle = ShardedPlayer.class,
+                            subscribe = @Subscribe(broadcastFixtureEvent = BroadcastFixtureEvent.TEST))
+                    public void onBroadcast(String s) { }
+                }
+                """);
+        compile(badSources);
+        assertErrorContains("禁止订阅 BroadcastAddress 广播事件");
     }
 }

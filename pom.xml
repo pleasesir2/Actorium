@@ -98,13 +98,12 @@
             <groupId>io.vertx</groupId>
             <artifactId>vertx-core</artifactId>
         </dependency>
-        <dependency>
-            <groupId>io.vertx</groupId>
-            <artifactId>vertx-web-client</artifactId>
-        </dependency>
+        <!-- Vert.x Options 类（如 DeploymentOptions）带 @DataObject 注解，编译期注解处理器需要可见；
+             provided 仅参与编译，不打入任何运行期 fat jar -->
         <dependency>
             <groupId>io.vertx</groupId>
             <artifactId>vertx-codegen</artifactId>
+            <scope>provided</scope>
         </dependency>
 
         <!-- DI 框架：Google Guice（替代 Spring DI） -->

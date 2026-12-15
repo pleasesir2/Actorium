@@ -19,6 +19,7 @@ import org.playmore.api.lock.LockHeaderCodec;
 import org.playmore.api.util.MethodUtil;
 import org.playmore.api.util.VertxUtil;
 import org.playmore.api.verticle.eventbus.ExternalEventConsumer;
+import org.playmore.api.verticle.eventbus.InternalEventEnvelope;
 import org.playmore.api.verticle.eventbus.SubscribeDispatcher;
 import org.playmore.api.verticle.eventbus.event.Address;
 import org.playmore.api.verticle.eventbus.event.InternalAddress;
@@ -41,6 +42,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -56,7 +58,7 @@ import static org.playmore.api.util.VertxUtil.buildOptions;
  * @Description:
  */
 @Log4j2
-public class BaseVerticle extends AbstractVerticle {
+public class BaseVerticle extends AbstractVerticle implements PlaymoreActor {
 
     // ==================== 静态路由表注册中心（类级别共享，零实例内存） ====================
 
@@ -161,19 +163,13 @@ public class BaseVerticle extends AbstractVerticle {
     private static final Map<Class<?>, Integer> MAILBOX_SIZE_CACHE = new ConcurrentHashMap<>();
 
     /**
-     * 本实例已注册的热更广播地址名集合（实例级去重）。
+     * 本实例已注册的热更广播地址名集合（实例级去重，按需懒初始化）。
      * <p>
-     * 热更广播事件是「每实例独立 consumer」模型，同一地址在同一实例只能注册一次，
-     * 否则 EventBus 会为同地址挂多个 consumer，导致同一条广播被 {@code invoke} 多次。
-     * <p>
-     * 两个注册来源共享此去重集合，保证幂等：
-     * <ul>
-     *   <li>{@link #registerExistingHotfixBroadcasts()}：新实例启动时补注册 REGISTRY 中已有的热更广播</li>
-     *   <li>{@link #handleRegisterBroadcast(Message)}：在线实例收到热更 publish 管理指令时注册</li>
-     * </ul>
-     * 二者可能对同一地址交叠触发（新实例启动与热更 publish 并发），靠此集合去重。
+     * 仅在发生热更广播事件时才创建集合，常态下万级 Actor 实例零集合分配；
+     * 两个注册来源（{@link #registerExistingHotfixBroadcasts()} 与 {@link #handleRegisterBroadcast(Message)}）
+     * 均在本 Verticle 自身 Context 上串行执行，无需 {@link ConcurrentHashMap}。
      */
-    private final Set<String> registeredHotfixBroadcasts = ConcurrentHashMap.newKeySet();
+    private Set<String> registeredHotfixBroadcasts;
 
     // ==================== 路由未命中标记 ====================
 
@@ -184,6 +180,14 @@ public class BaseVerticle extends AbstractVerticle {
     public record RouteMiss() {
         public static final RouteMiss MISSING = new RouteMiss();
     }
+
+    /**
+     * 分片托管入口把应答交给玩家邮箱之后返回这个哨兵。
+     * {@code replyResult} 看到它就不再 {@code event.reply}，由邮箱在玩家 Context 上完成应答。
+     * 只有 {@link #allowAsyncTakeover()} 为 true 的 Verticle 可以返回它。
+     * {@code @Subscribe} 方法本身仍然必须同步返回，不能返回 {@link Future}。
+     */
+    public static final Object ASYNC_TAKEOVER = new Object();
 
     /**
      * EventBus 消费侧 INTERNAL Span 策略（见 doc/refactor/opentelemetry-tracing-unification-plan.md §9.1 / §14.1）：
@@ -200,13 +204,25 @@ public class BaseVerticle extends AbstractVerticle {
     public void start() throws Exception {
         register();
         registerExternal();
-        // 注册管理 consumer（用于热更广播事件时接收注册指令）
-        registerMgmtConsumer();
-        // 补注册「本实例部署前已发生的热更广播事件」：
-        // 广播是每实例独立 consumer，register() 的 registerGeneratedBroadcast() 只覆盖编译期广播，
-        // 而 CLASS_EXTERNAL_BROADCAST_REGISTRY 中的热更广播只在热更当时 publish 给了在线实例，
-        // 之后新部署的实例不主动补注册就会漏收。必须在 mgmt consumer 就绪后执行（去重集合保证幂等）。
-        registerExistingHotfixBroadcasts();
+        if (enableMgmtBroadcastConsumer()) {
+            // 注册管理 consumer（用于热更广播事件时接收注册指令）
+            registerMgmtConsumer();
+            // 补注册「本实例部署前已发生的热更广播事件」：
+            // 广播是每实例独立 consumer，register() 的 registerGeneratedBroadcast() 只覆盖编译期广播，
+            // 而 CLASS_EXTERNAL_BROADCAST_REGISTRY 中的热更广播只在热更当时 publish 给了在线实例，
+            // 之后新部署的实例不主动补注册就会漏收。必须在 mgmt consumer 就绪后执行（去重集合保证幂等）。
+            registerExistingHotfixBroadcasts();
+        }
+    }
+
+    /**
+     * 是否注册热更广播管理 consumer（{@code mgmt_{simpleName}}）。
+     * <p>
+     * 仅依赖归并路由的分片托管 Verticle（如 {@code PlayerShardActor}）可覆写为 {@code false}，
+     * 省去共享管理地址上的额外 consumer。
+     */
+    protected boolean enableMgmtBroadcastConsumer() {
+        return true;
     }
 
     @Override
@@ -349,7 +365,10 @@ public class BaseVerticle extends AbstractVerticle {
      * @return true 表示本次实际注册，false 表示已注册过（跳过）
      */
     private boolean doRegisterHotfixBroadcast(Address address, ExternalEventConsumer consumer) {
-        // 幂等：同一地址在本实例只注册一次
+        // 幂等：同一地址在本实例只注册一次（懒初始化，常态零分配）
+        if (registeredHotfixBroadcasts == null) {
+            registeredHotfixBroadcasts = new HashSet<>(4);
+        }
         if (!registeredHotfixBroadcasts.add(address.name())) {
             return false;
         }
@@ -374,7 +393,7 @@ public class BaseVerticle extends AbstractVerticle {
      *   <li>注册 consumer 到 ExternalEventManager（幂等，用于热更兼容）</li>
      * </ol>
      */
-    private void registerExternal() {
+    protected void registerExternal() {
         if (!AppContext.isInitialized()) {
             return;
         }
@@ -392,6 +411,20 @@ public class BaseVerticle extends AbstractVerticle {
     }
 
     /**
+     * 获取指定 Actor 类的编译期生成 {@link SubscribeDispatcher}（供分片 Verticle 复用）。
+     */
+    public static SubscribeDispatcher loadDispatcherFor(Class<?> actorClass) {
+        return DISPATCHER_CACHE.computeIfAbsent(actorClass, BaseVerticle::loadDispatcher);
+    }
+
+    /**
+     * 本 Verticle 的归并入口地址（默认从自身编译期 dispatcher 读取；分片托管 Verticle 可覆写直接声明）。
+     */
+    protected Address internalEventEntry() {
+        return dispatcher().internalEventAddress();
+    }
+
+    /**
      * 注册 @Subscribe 标注的事件处理方法（静态路由表优化）
      * 收益：万人在线时，从每个实例独立创建 HashMap + N 个 Lambda 闭包（≈48字节/条目×N实例）
      * 优化为所有实例共享一份静态 Map（≈48字节/条目×1份），实例内存降低至接近 0。
@@ -401,7 +434,7 @@ public class BaseVerticle extends AbstractVerticle {
         registerGeneratedBroadcast();
 
         // 2. 归并 consumer：本 Verticle 存在内部域时注册单个归并入口 consumer
-        Address entry = dispatcher().internalEventAddress();
+        Address entry = internalEventEntry();
         if (entry != null) {
             registerInternalEventConsumer(entry);
         }
@@ -470,6 +503,7 @@ public class BaseVerticle extends AbstractVerticle {
      */
     private void registerInternalEventConsumer(Address entry) {
         // 归并入口 + 实例后缀（roleId / sceneId / 空）
+        String metricAddress = entry.getAddress();
         String realAddress = VertxUtil.buildAddress(entry, uniqueAddress());
         String consumerName = MethodUtil.consumerName(this.getClass(), "dispatchInternalEvent");
 
@@ -478,11 +512,18 @@ public class BaseVerticle extends AbstractVerticle {
         MessageConsumer<Object> mc = vertx.eventBus().consumer(options, event -> {
             long startTime = System.currentTimeMillis();
             try {
-                replyResult(event, dispatchInternalEvent(event), realAddress, consumerName, startTime);
+                replyResult(event, dispatchInternalEvent(event), realAddress, metricAddress, consumerName, startTime);
+            } catch (io.vertx.core.eventbus.ReplyException replyEx) {
+                if (event.replyAddress() != null) {
+                    event.fail(replyEx.failureCode(), replyEx.getMessage());
+                }
+                recordMessageCost(realAddress, metricAddress, consumerName, startTime);
             } catch (Throwable tx) {
                 log.error("vertx eventbus, ads: {}, consumer: {}, error: {}", realAddress, consumerName, tx);
-                event.reply(tx);
-                recordMessageCost(realAddress, consumerName, startTime);
+                if (event.replyAddress() != null) {
+                    event.reply(tx);
+                }
+                recordMessageCost(realAddress, metricAddress, consumerName, startTime);
             }
         });
     }
@@ -498,26 +539,67 @@ public class BaseVerticle extends AbstractVerticle {
      * 需要异步逻辑时：虚拟线程模型用 {@code PmFuture.await()}（挂起整条调用栈，串行不破）；
      * EVENT_LOOP 模型用 {@code lockWriteAsync + compose}。
      * 生成代码与热更注册均已做编译期 / 注册期拦截，此处为运行期兜底防线。
+     * <p>
+     * 分片托管入口可以把已经入队的消息标成 {@link #ASYNC_TAKEOVER}：EventBus 这条任务马上结束，
+     * 真正的执行和 {@code reply} 发生在玩家自己的邮箱里。这不是 {@code @Subscribe} 返回 Future。
      */
     private void replyResult(Message<?> event, Object rs, String realAddress,
-                             String consumerName, long startTime) {
+                             String metricAddress, String consumerName, long startTime) {
         if (rs instanceof Future) {
             MetricsManager.increment(ActorMetric.SUBSCRIBE_INVALID_ASYNC_RETURN);
             throw new IllegalStateException("@Subscribe/@ExternalSubscribe 必须同步返回（doc/54 §5.6），"
                     + "禁止返回 io.vertx.core.Future：ads=" + realAddress + ", consumer=" + consumerName);
         }
-        event.reply(rs, buildOptions());
-        recordMessageCost(realAddress, consumerName, startTime);
+        if (rs == ASYNC_TAKEOVER) {
+            if (!allowAsyncTakeover()) {
+                throw new IllegalStateException("只有分片托管入口可以返回 ASYNC_TAKEOVER：ads=" + realAddress);
+            }
+            recordMessageCost(realAddress, metricAddress, consumerName, startTime);
+            return;
+        }
+        if (event.replyAddress() != null) {
+            event.reply(rs, buildOptions());
+        }
+        recordMessageCost(realAddress, metricAddress, consumerName, startTime);
     }
 
     /**
-     * 慢消息告警（异步回包时统计到 Future 落定，覆盖真实往返耗时）
+     * EventBus 回退路径把消息交给玩家邮箱后，用 {@link #ASYNC_TAKEOVER} 推迟 reply。
+     * 热路径走本地直投，不经过这里。
      */
-    private void recordMessageCost(String realAddress, String consumerName, long startTime) {
+    protected boolean allowAsyncTakeover() {
+        return false;
+    }
+
+    /**
+     * 在信封携带的链路和锁上下文里执行任务，结束时清掉本条消息写进 Context 的 lineage。
+     */
+    protected void runWithEnvelope(InternalEventEnvelope envelope, EnvelopeTask task) throws Throwable {
+        Scope scope = envelope != null ? activateEnvelopeTraceContext(envelope) : null;
+        try {
+            task.run();
+        } finally {
+            CoroutineLineages.clearTaskLocal();
+            if (scope != null) {
+                scope.close();
+            }
+        }
+    }
+
+    @FunctionalInterface
+    protected interface EnvelopeTask {
+        void run() throws Throwable;
+    }
+
+    /**
+     * 慢消息告警（日志打印带实例后缀的完整 {@code realAddress} 便于定位，
+     * Micrometer 指标使用低基数 {@code metricAddress} 防止按 roleId 基数爆炸）。
+     */
+    private void recordMessageCost(String realAddress, String metricAddress, String consumerName, long startTime) {
         long costMills = System.currentTimeMillis() - startTime;
         if (costMills >= NumberUtil.HALF_OF_HUNDRED) {
             log.warn("vertx eventbus, ads: {}, consumer: {}, costMills: {}ms", realAddress, consumerName, costMills);
-            MetricsManager.increment(ActorMetric.MESSAGE_SLOW, "address", realAddress);
+            MetricsManager.increment(ActorMetric.MESSAGE_SLOW, "address", metricAddress);
         }
     }
 
@@ -531,55 +613,52 @@ public class BaseVerticle extends AbstractVerticle {
      *   <li>dynamicDispatch() — 热更动态新增方法钩子（由热更子类覆盖）</li>
      * </ol>
      * <p>
-     * <b>链路传播</b>（见文档 §9.1）：headers 携带 W3C traceparent + traceId（而非消息体），
-     * 语义正确（trace 是传输层元数据）。消费侧默认 <b>propagate-only</b>：提取 traceparent
-     * 恢复完整 OTel Context 并短暂激活（同步 MDC），处理逻辑内的出站调用（gRPC / EventBus）
-     * 自动继承上游链路；结束<b>精确恢复</b>此前 Context 与 MDC，不污染 Actor 线程。
-     * {@code observability.tracing-policy.eventbus-span-mode=all} 时每事件再建一个
-     * INTERNAL Span（排障用，默认关闭）。
+     * <b>快路径</b>：{@link VertxUtil} 进程内归并事件通过 {@link InternalEventEnvelope} 直传
+     * {@link Address} 枚举、{@link ContextSnapshot} 与 {@link LockPropagation}，零 {@code MultiMap}、
+     * 零字符串反查、零 W3C 解析；旧 header 路径保留作兜底兼容。
      *
-     * @param message EventBus 原始消息（body=payload, headers={eventAddress, traceparent, traceId}）
+     * @param message EventBus 原始消息
      * @return 方法执行结果
      */
     protected Object dispatchInternalEvent(Message<Object> message) throws Throwable {
-        // 从 headers 提取 eventAddress
-        String addressName = message.headers().get(VertxUtil.HEADER_EVENT_ADDRESS);
-        Object payload = message.body();
-
-        Address eventAddress = resolveAddress(addressName);
-        if (eventAddress == null) {
-            log.warn("内部事件地址解析失败, clazz: {}, addressName: {}", this.getClass().getSimpleName(), addressName);
-            return null;
+        Object rawBody = message.body();
+        final Address eventAddress;
+        final Object payload;
+        final String targetId;
+        final InternalEventEnvelope envelope;
+        if (rawBody instanceof InternalEventEnvelope env) {
+            envelope = env;
+            eventAddress = env.eventAddress();
+            payload = env.payload();
+            targetId = env.targetId();
+            if (eventAddress == null) {
+                log.warn("内部事件信封缺少事件地址, clazz: {}", this.getClass().getSimpleName());
+                return null;
+            }
+        } else {
+            envelope = null;
+            targetId = null;
+            // 兼容兜底路径：从 headers 提取 eventAddress 字符串并反查枚举
+            String addressName = message.headers().get(VertxUtil.HEADER_EVENT_ADDRESS);
+            payload = rawBody;
+            eventAddress = resolveAddress(addressName);
+            if (eventAddress == null) {
+                log.warn("内部事件地址解析失败, clazz: {}, addressName: {}", this.getClass().getSimpleName(), addressName);
+                return null;
+            }
         }
 
         // 恢复上游链路 + MDC：消费逻辑执行期间短暂激活，结束精确恢复（null scope 允许）
-        try (Scope _ = activateEventTraceContext(message)) {
+        try (Scope _ = envelope != null
+                ? activateEnvelopeTraceContext(envelope)
+                : activateEventTraceContext(message)) {
             Span span = EVENTBUS_SPAN_ALL ? startEventbusSpan(eventAddress) : null;
             try (Scope spanScope = span != null ? span.makeCurrent() : null) {
                 if (spanScope != null) {
                     // Span 的 traceId/spanId 同步到 MDC（对齐日志）
                     OTelInitializer.syncMdcFromContext();
                 }
-                // 1. 编译期生成的静态分发（@Subscribe + @ExternalSubscribe 统一 switch）
-                Object result = generatedDispatch(eventAddress, payload);
-                if (result != RouteMiss.MISSING) {
-                    return result;
-                }
-
-                // 2. 热更动态注册的外部路由（CLASS_EXTERNAL_ROUTE_REGISTRY）
-                result = dispatchExternalRoute(eventAddress, payload);
-                if (result != RouteMiss.MISSING) {
-                    return result;
-                }
-
-                // 3. 热更动态新增方法钩子（由热更子类覆盖 dynamicDispatch）
-                result = dynamicDispatch(eventAddress, payload);
-                if (result != RouteMiss.MISSING) {
-                    return result;
-                }
-
-                log.warn("内部事件路由未找到, clazz: {}, address: {}", this.getClass().getSimpleName(), eventAddress);
-                return null;
+                return dispatchEvent(message, eventAddress, payload, targetId);
             } catch (Throwable t) {
                 if (span != null) {
                     span.setStatus(StatusCode.ERROR, t.getMessage());
@@ -594,6 +673,97 @@ public class BaseVerticle extends AbstractVerticle {
                 // 锁句柄由 try-with-resources 释放，这里不再强制关锁。
                 CoroutineLineages.clearTaskLocal();
             }
+        }
+    }
+
+    /**
+     * 事件路由执行钩子（在链路与锁上下文激活之后、{@code clearTaskLocal()} 之前调用）。
+     * <p>
+     * 默认执行本 Verticle 的三层路由（编译期静态分发 → 热更外部路由 → 动态子类钩子）；
+     * 分片托管 Verticle（如 {@code PlayerShardActor}）可覆写此方法，按 {@code targetId}
+     * 定位实体并绑定 {@link ActorContext} 后再分发。
+     */
+    protected Object dispatchEvent(Message<Object> message, Address eventAddress,
+                                   Object payload, String targetId) throws Throwable {
+        // 1. 编译期生成的静态分发（@Subscribe + @ExternalSubscribe 统一 switch）
+        Object result = generatedDispatch(eventAddress, payload);
+        if (result != RouteMiss.MISSING) {
+            return result;
+        }
+
+        // 2. 热更动态注册的外部路由（CLASS_EXTERNAL_ROUTE_REGISTRY）
+        result = dispatchExternalRoute(eventAddress, payload);
+        if (result != RouteMiss.MISSING) {
+            return result;
+        }
+
+        // 3. 热更动态新增方法钩子（由热更子类覆盖 dynamicDispatch）
+        result = dynamicDispatch(eventAddress, payload);
+        if (result != RouteMiss.MISSING) {
+            return result;
+        }
+
+        log.warn("内部事件路由未找到, clazz: {}, address: {}", this.getClass().getSimpleName(), eventAddress);
+        return null;
+    }
+
+    /**
+     * 按指定 Actor 类分发已热更动态注册的外部路由（供分片托管 Verticle 复用热更表）。
+     */
+    public static Object dispatchExternalRouteFor(Class<?> actorClass, Address eventAddress, Object payload) {
+        Map<Address, ExternalEventConsumer> extMap = CLASS_EXTERNAL_ROUTE_REGISTRY.get(actorClass);
+        if (extMap == null) {
+            return RouteMiss.MISSING;
+        }
+        ExternalEventConsumer consumer = extMap.get(eventAddress);
+        if (consumer == null) {
+            return RouteMiss.MISSING;
+        }
+        try {
+            return consumer.invoke(payload);
+        } catch (Throwable t) {
+            throw new RuntimeException("热更外部路由调用失败: " + eventAddress, t);
+        }
+    }
+
+    /**
+     * 从 {@link InternalEventEnvelope} 直接恢复上游链路与锁上下文（热路径：零 header 解析）。
+     * <p>
+     * 无有效链路且无锁传播时直接返回 {@code null}（零对象分配）。
+     */
+    private Scope activateEnvelopeTraceContext(InternalEventEnvelope env) {
+        try {
+            ContextSnapshot snapshot = env.traceSnapshot();
+            LockPropagation localRef = env.lockPropagation();
+            boolean hasTrace = snapshot != null && (snapshot.hasValidSpan() || snapshot.traceId() != null);
+            if (!hasTrace && localRef == null) {
+                return null;
+            }
+            ContextSnapshot effective = snapshot != null ? snapshot : ContextSnapshot.noop();
+            if (localRef != null) {
+                effective = effective.withLock(localRef);
+            }
+            Scope traceScope = effective.activate();
+            if (localRef == null) {
+                return traceScope;
+            }
+            AutoCloseable lineageScope = LockContextRuntime.current().activateInboundLineage(localRef);
+            Scope trace = traceScope;
+            return () -> {
+                try {
+                    if (lineageScope != null) {
+                        lineageScope.close();
+                    }
+                } catch (Exception closeEx) {
+                    log.debug("lock lineage 恢复失败", closeEx);
+                } finally {
+                    if (trace != null) {
+                        trace.close();
+                    }
+                }
+            };
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -818,13 +988,14 @@ public class BaseVerticle extends AbstractVerticle {
     public <P, T> void register(Address address,
                                 String consumerName,
                                 Function<P, T> consumer) {
+        String metricAddress = address.getAddress();
         String realAddress;
         if (address instanceof InternalAddress) {
             realAddress = VertxUtil.buildAddress(address, uniqueAddress());
         } else {
-            realAddress = address.getAddress();
+            realAddress = metricAddress;
         }
-        registerFunction(realAddress, consumerName, consumer);
+        registerFunction(realAddress, metricAddress, consumerName, consumer);
     }
 
     /**
@@ -837,13 +1008,14 @@ public class BaseVerticle extends AbstractVerticle {
     public <T> void register(Address address,
                              String consumerName,
                              Consumer<T> consumer) {
+        String metricAddress = address.getAddress();
         String realAddress;
         if (address instanceof InternalAddress) {
             realAddress = VertxUtil.buildAddress(address, uniqueAddress());
         } else {
-            realAddress = VertxUtil.buildAddress(address);
+            realAddress = metricAddress;
         }
-        registerConsumer(realAddress, consumerName, consumer);
+        registerConsumer(realAddress, metricAddress, consumerName, consumer);
     }
 
     /**
@@ -856,19 +1028,21 @@ public class BaseVerticle extends AbstractVerticle {
      */
     public <P, T> void register(String address, boolean nua, String consumerName, Function<P, T> consumer) {
         String realAddress = nua ? VertxUtil.buildAddress(address, uniqueAddress()) : address;
-        registerFunction(realAddress, consumerName, consumer);
+        registerFunction(realAddress, address, consumerName, consumer);
     }
 
     /**
      * 注册callback消费者
      *
-     * @param realAddress  真实请求地址
-     * @param consumerName 消费者名称
-     * @param consumer     消费者逻辑
-     * @param <P>          逻辑参数泛型
-     * @param <T>          返回参数泛型
+     * @param realAddress   真实请求地址
+     * @param metricAddress 低基数指标地址（不含实例后缀）
+     * @param consumerName  消费者名称
+     * @param consumer      消费者逻辑
+     * @param <P>           逻辑参数泛型
+     * @param <T>           返回参数泛型
      */
     private <P, T> void registerFunction(String realAddress,
+                                         String metricAddress,
                                          String consumerName,
                                          Function<P, T> consumer) {
         MessageConsumerOptions options = new MessageConsumerOptions()
@@ -882,11 +1056,15 @@ public class BaseVerticle extends AbstractVerticle {
             try (Scope traceScope = restoreTraceContext(event)) {
                 try {
                     T rs = consumer.apply(msg);
-                    event.reply(rs, buildOptions());
+                    if (event.replyAddress() != null) {
+                        event.reply(rs, buildOptions());
+                    }
                 } catch (Throwable tx) {
                     log.error("vertx eventbus, ads: {}, msg: {}, consumer: {}, error: {}", realAddress, msg,
                             consumerName, tx);
-                    event.reply(tx);
+                    if (event.replyAddress() != null) {
+                        event.reply(tx);
+                    }
                 } finally {
                     CoroutineLineages.clearTaskLocal();
                 }
@@ -894,11 +1072,11 @@ public class BaseVerticle extends AbstractVerticle {
 
             long costMills = System.currentTimeMillis() - startTime;
             // EventBus 消息吞吐/延迟/错误等指标由 vertx-micrometer-metrics 官方包自动采集
-            // 此处仅记录业务层慢消息告警
+            // 此处仅记录业务层慢消息告警（tag 使用低基数 metricAddress，防止按玩家 ID 膨胀）
             if (costMills >= NumberUtil.HALF_OF_HUNDRED) {
                 log.warn("vertx eventbus, ads: {}, msg: {}, consumer: {}, costMills: {}ms", realAddress, msg,
                         consumerName, costMills);
-                MetricsManager.increment(ActorMetric.MESSAGE_SLOW, "address", realAddress);
+                MetricsManager.increment(ActorMetric.MESSAGE_SLOW, "address", metricAddress);
             }
         });
     }
@@ -906,11 +1084,13 @@ public class BaseVerticle extends AbstractVerticle {
     /**
      * 注册cast事件消费者
      *
-     * @param realAddress 实际地址
-     * @param consumer    事件消费者
-     * @param <T>         事件消费者返回参数泛型
+     * @param realAddress   实际地址
+     * @param metricAddress 低基数指标地址（不含实例后缀）
+     * @param consumer      事件消费者
+     * @param <T>           事件消费者返回参数泛型
      */
     private <T> void registerConsumer(String realAddress,
+                                      String metricAddress,
                                       String consumerName,
                                       Consumer<T> consumer) {
         MessageConsumerOptions options = new MessageConsumerOptions()
@@ -924,7 +1104,9 @@ public class BaseVerticle extends AbstractVerticle {
             try (Scope traceScope = restoreTraceContext(event)) {
                 try {
                     consumer.accept(msg);
-                    event.reply(null);
+                    if (event.replyAddress() != null) {
+                        event.reply(null);
+                    }
                 } catch (Throwable tx) {
                     log.error("vertx eventbus, ads: {}, msg: {}, consumer: {}, error: {}", realAddress, msg, consumerName, tx);
                 } finally {
@@ -934,10 +1116,10 @@ public class BaseVerticle extends AbstractVerticle {
 
             long costMills = System.currentTimeMillis() - startTime;
             // EventBus 消息吞吐/延迟/错误等指标由 vertx-micrometer-metrics 官方包自动采集
-            // 此处仅记录业务层慢消息告警
+            // 此处仅记录业务层慢消息告警（tag 使用低基数 metricAddress，防止按玩家 ID 膨胀）
             if (costMills >= NumberUtil.HALF_OF_HUNDRED) {
                 log.warn("vertx eventbus, ads: {}, msg: {}, consumer: {}, costMills: {}ms", realAddress, msg, consumerName, costMills);
-                MetricsManager.increment(ActorMetric.MESSAGE_SLOW, "address", realAddress);
+                MetricsManager.increment(ActorMetric.MESSAGE_SLOW, "address", metricAddress);
             }
         });
     }
@@ -953,7 +1135,7 @@ public class BaseVerticle extends AbstractVerticle {
 
     public <T> void register(String address, boolean nua, String consumerName, Consumer<T> consumer) {
         String realAddress = nua ? VertxUtil.buildAddress(address, uniqueAddress()) : address;
-        registerConsumer(realAddress, consumerName, consumer);
+        registerConsumer(realAddress, address, consumerName, consumer);
     }
 
     /**

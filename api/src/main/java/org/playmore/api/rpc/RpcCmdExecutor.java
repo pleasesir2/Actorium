@@ -124,7 +124,7 @@ public final class RpcCmdExecutor {
                     envelope.rsCmd(), binding.rsCmd(), binding.handlerName());
         }
 
-        PlayerEntity actor = Vertx.currentContext() == null ? null : VertxUtil.actor();
+        PlayerEntity actor = VertxUtil.actorOrNull();
         return execute(binding, envelope.request(), actor);
     }
 }

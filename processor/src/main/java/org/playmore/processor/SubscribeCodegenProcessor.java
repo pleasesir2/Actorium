@@ -39,6 +39,7 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
     private static final String EXTERNAL_SUBSCRIBE_FQN = "org.playmore.api.annotation.ExternalSubscribe";
     private static final String INTERNAL_ADDRESS_FQN = "org.playmore.api.verticle.eventbus.event.InternalAddress";
     private static final String BROADCAST_ADDRESS_FQN = "org.playmore.api.verticle.eventbus.event.BroadcastAddress";
+    private static final String BASE_VERTICLE_FQN = "org.playmore.api.verticle.BaseVerticle";
 
     // ==================== EventBus 载荷类型白名单（编译期硬约束，详见 docs §议题二） ====================
 
@@ -185,6 +186,14 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
         return typeUtils.isAssignable(enumType.asType(), markerElem.asType());
     }
 
+    private boolean isAssignableToBaseVerticle(TypeElement classElement) {
+        TypeElement baseVerticleElem = elementUtils.getTypeElement(BASE_VERTICLE_FQN);
+        if (baseVerticleElem == null) {
+            return true;
+        }
+        return typeUtils.isAssignable(classElement.asType(), baseVerticleElem.asType());
+    }
+
     // ==================== @Subscribe 收集 ====================
 
     private void collectSubscribeMethods(RoundEnvironment roundEnv) {
@@ -313,6 +322,17 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
             for (ExternalMethodInfo m : extMethods) {
                 if (m.broadcast) extBroadcastMethods.add(m);
                 else extDispatchMethods.add(m);
+            }
+
+            // 非 BaseVerticle 实体（分片托管的轻量 Actor，如 PlayerActor）编译期禁止声明 BroadcastAddress：
+            // 避免高基数动态实体挂共享 EventBus 广播地址引发 COW 拷贝风暴，全服通知请走管理器遍历扇出。
+            if ((!broadcastMethods.isEmpty() || !extBroadcastMethods.isEmpty())
+                    && !isAssignableToBaseVerticle(classElement)) {
+                processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR,
+                        "[SubscribeCodegen] 非 BaseVerticle 的分片托管 Actor 禁止订阅 BroadcastAddress 广播事件: "
+                                + classElement.getQualifiedName()
+                                + "（请改用 InternalAddress 并通过管理器遍历扇出）");
+                continue;
             }
 
             generateDispatcherClass(classElement,
@@ -713,8 +733,8 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
             w.println("        // 无 @ExternalSubscribe 方法，保持空实现");
         } else {
             String dispatcherClass = className + "$$SubscribeDispatcher";
-            // 幂等检查：每个 Verticle 类只登记一次 setter
-            w.println("        if (!manager.markExternalInitialized(((BaseVerticle) self).getClass())) {");
+            // 幂等检查：每个 Actor 类只登记一次 setter（支持 BaseVerticle 与分片托管的 PlaymoreActor）
+            w.println("        if (!manager.markExternalInitialized(" + className + ".class)) {");
             w.println("            return; // 已初始化（幂等）");
             w.println("        }");
             // 登记 dispatcher static setter（热更时重指向 static 字段）

@@ -3,7 +3,7 @@ package org.playmore.api.domain.gm;
 
 import lombok.Getter;
 import lombok.Setter;
-import org.playmore.api.verticle.BaseVerticle;
+import org.playmore.api.verticle.PlaymoreActor;
 import org.playmore.api.verticle.eventbus.ExternalEventConsumer;
 import org.playmore.api.verticle.eventbus.event.Address;
 import org.playmore.api.verticle.eventbus.event.InternalAddress;
@@ -19,14 +19,14 @@ import java.util.Arrays;
  */
 public class GmRelation {
     @Getter
-    protected Class<? extends BaseVerticle> clazz;
+    protected Class<? extends PlaymoreActor> clazz;
     protected Address[] events;
     protected boolean uniqueAddress;
     @Setter
     @Getter
     private ExternalEventConsumer consumer;
 
-    public GmRelation(Class<? extends BaseVerticle> clazz, ExternalEventConsumer consumer) {
+    public GmRelation(Class<? extends PlaymoreActor> clazz, ExternalEventConsumer consumer) {
         this.consumer = consumer;
         this.clazz = clazz;
     }

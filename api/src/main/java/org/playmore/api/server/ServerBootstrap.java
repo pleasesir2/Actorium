@@ -13,7 +13,6 @@ import org.playmore.api.metrics.MailboxDiscardWatchdog;
 import org.playmore.api.metrics.VertxMetricsBootstrap;
 import org.playmore.api.util.VertxUtil;
 import org.playmore.api.verticle.codec.InJvmMessageCodec;
-import org.playmore.api.verticle.eventbus.interceptor.ActorActivationInterceptor;
 import org.playmore.common.component.ComponentManager;
 import org.playmore.common.config.AppConfig;
 import org.playmore.common.config.EnvironmentGuard;
@@ -192,9 +191,8 @@ public class ServerBootstrap {
             }
             VertxHolder.init(Vertx.vertx(vertxOptions));
             VertxHolder.vertx.eventBus().registerCodec(new InJvmMessageCodec());
-            // 必达投递拦截器：必须在任何组件启动（可能立即产生投递）之前注册。
-            // 各服务统一注册，未注册激活器的域里它只是一次注册表查找后放行。
-            ActorActivationInterceptor.register(VertxHolder.vertx);
+            // 必达投递已前移至 VertxUtil.*MustDeliver 发送入口按需触发（经 ActorActivationInterceptor.activateAnd*），
+            // 不再挂载全局 EventBus OutboundInterceptor，避免 100% 普通消息承受无谓拦截器开销。
             // 邮箱溢出丢弃看门狗：采样 vertx.eventbus.discarded，静默丢弃变有声告警
             // （依赖 metrics 开启后 Vert.x 内核自动计数，自身只做周期读取，零热路径成本）
             if (metricsEnabled) {

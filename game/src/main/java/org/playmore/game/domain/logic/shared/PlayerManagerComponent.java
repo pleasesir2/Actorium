@@ -19,6 +19,7 @@ import org.playmore.api.exception.GameException;
 import org.playmore.api.util.VertxUtil;
 import org.playmore.api.verticle.DeployVerticleOptions;
 import org.playmore.api.verticle.db.MongoShardRouter;
+import org.playmore.api.verticle.eventbus.EventBusShardRegistry;
 import org.playmore.api.verticle.eventbus.event.impl.DatabaseEvent;
 import org.playmore.api.verticle.eventbus.event.impl.EventBusEntry;
 import org.playmore.api.verticle.eventbus.event.impl.PlayerEvent;
@@ -32,8 +33,7 @@ import org.playmore.common.msg.ChannelId;
 import org.playmore.common.transport.proto.PbChannelId;
 import org.playmore.common.util.CheckNull;
 import org.playmore.common.util.VertxHolder;
-import org.playmore.game.domain.logic.playerservice.PlayerActor;
-import org.playmore.game.domain.logic.playerservice.role.Account;
+import org.playmore.game.domain.logic.playerservice.PlayerShardActor;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -43,11 +43,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 玩家管理器 —— player 域的活跃 Actor 索引、会话在线集合与按需激活器。
@@ -65,11 +67,17 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
 
     private static final String COLL_ROLE = "role";
 
-    private final MultiLevelCache<Long, String> cache;
+    /** 分片 Verticle 部署 / 卸载超时（秒）。 */
+    private static final long SHARD_DEPLOY_TIMEOUT_SECONDS = 30;
+
+    /** 活跃玩家索引：roleId → 分片激活代际令牌（shared 域绝不持有 PlayerActor 引用，编译期隔绝跨线程直碰）。 */
+    private final MultiLevelCache<Long, Long> cache;
     private final Set<Long> onlineKeys = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean stopping = new AtomicBoolean(false);
     private final LoginAdmission loginAdmission;
     private final long activateTimeoutNanos;
+    private final AtomicReference<PlayerShardHandle[]> shards = new AtomicReference<>();
+    private final CopyOnWriteArrayList<String> shardDeploymentIds = new CopyOnWriteArrayList<>();
 
     public PlayerManagerComponent() {
         this.loginAdmission = new LoginAdmission(
@@ -82,8 +90,8 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
                 AppConfig.getString("player.cache.expire-policy", "timed"));
         long lruWeight = Math.max(1L, maxSize / 4);
         long rankWeight = Math.max(1L, maxSize - lruWeight);
-        TierSpec<Long, String> rank = TierSpec.<Long, String>priority("rank").maxWeight(rankWeight);
-        TierSpec<Long, String> lru = TierSpec.<Long, String>lru("lru").maxWeight(lruWeight);
+        TierSpec<Long, Long> rank = TierSpec.<Long, Long>priority("rank").maxWeight(rankWeight);
+        TierSpec<Long, Long> lru = TierSpec.<Long, Long>lru("lru").maxWeight(lruWeight);
         if (timed) {
             Duration idle = Duration.ofSeconds(expireSec);
             rank.expireAfterAccess(idle);
@@ -102,23 +110,23 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
             activateTimeoutMs = 8_000L;
         }
         this.activateTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(activateTimeoutMs);
-        this.cache = MultiLevelCache.<Long, String>builder()
+        this.cache = MultiLevelCache.<Long, Long>builder()
                 .name("player")
                 .addTier(TierSpec.pinned("retain"))
                 .addTier(rank)
                 .addTier(lru)
                 .loadTimeout(Duration.ofMillis(activateTimeoutMs))
                 .loader(this::deployPlayer)
-                .unloader(PlayerManagerComponent::undeployActor)
+                .unloader(this::undeployActor)
                 .retireTimeout(Duration.ofMillis(retireMs))
                 .retireBackgroundRetry(Duration.ofMillis(retireBackgroundMs))
-                .evictionListener((key, deploymentId, cause) ->
-                        log.info("活跃 player 被真淘汰, key: {}, cause: {}, 卸载 Actor: {}",
-                                key, cause, deploymentId))
-                .discardListener((key, deploymentId) -> {
-                    log.warn("活跃 player 加载结果被丢弃（并发写入或超时迟到），卸载孤儿 Actor, key: {}, deploymentId: {}",
-                            key, deploymentId);
-                    return undeployActor(key, deploymentId);
+                .evictionListener((key, token, cause) ->
+                        log.info("活跃 player 被真淘汰, key: {}, cause: {}, shard: {}, token: {}",
+                                key, cause, PlayerShardRouter.shardOf(key), token))
+                .discardListener((key, token) -> {
+                    log.warn("活跃 player 加载结果被丢弃（并发写入或超时迟到），退役孤儿 Actor, key: {}, shard: {}, token: {}",
+                            key, PlayerShardRouter.shardOf(key), token);
+                    return undeployActor(key, token);
                 })
                 .build();
         MetricsManager.gauge(PlayerMetric.ONLINE_COUNT, this, PlayerManagerComponent::onlineCount);
@@ -190,8 +198,8 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
         return cache.get(roleId, id -> {
             ownedLoad.set(true);
             return deployPlayer(id, channelId, newRole, seedDoc);
-        }, true).compose(deploymentId -> {
-            if (deploymentId == null) {
+        }, true).compose(actor -> {
+            if (actor == null) {
                 return Future.succeededFuture(Boolean.FALSE);
             }
             if (!cache.isPinned(roleId)) {
@@ -257,13 +265,13 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
         });
     }
 
-    private Future<String> deployPlayer(Long roleId) {
+    private Future<Long> deployPlayer(Long roleId) {
         long deadlineNanos = resolveLoadDeadlineNanos(roleId);
         return replayThenLoad(roleId).compose(snapshot ->
                 deployIfInTime(roleId, snapshot, null, false, deadlineNanos));
     }
 
-    private Future<String> deployPlayer(Long roleId, PbChannelId channelId, boolean newRole, JsonObject seedDoc) {
+    private Future<Long> deployPlayer(Long roleId, PbChannelId channelId, boolean newRole, JsonObject seedDoc) {
         long deadlineNanos = resolveLoadDeadlineNanos(roleId);
         if (seedDoc != null) {
             return deployIfInTime(roleId, seedDoc, channelId, newRole, deadlineNanos);
@@ -280,11 +288,11 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
         return System.nanoTime() + remaining;
     }
 
-    /** 快照已经晚于统一激活截止时不再部署。部署发出之后若超时，由缓存丢弃回调卸载。 */
-    private Future<String> deployIfInTime(Long roleId, JsonObject snapshot, PbChannelId channelId,
-                                          boolean newRole, long deadlineNanos) {
+    /** 快照已经晚于统一激活截止时不再激活。激活发出之后若超时，由缓存丢弃回调退役。 */
+    private Future<Long> deployIfInTime(Long roleId, JsonObject snapshot, PbChannelId channelId,
+                                        boolean newRole, long deadlineNanos) {
         if (System.nanoTime() - deadlineNanos >= 0L || cache.remainingLoadNanos(roleId) <= 0L) {
-            log.warn("激活截止已过，跳过部署, roleId: {}", roleId);
+            log.warn("激活截止已过，跳过分片激活, roleId: {}", roleId);
             return Future.failedFuture(new TimeoutException("player activate deadline exceeded, roleId=" + roleId));
         }
         return deployActor(roleId, snapshot, channelId, newRole);
@@ -313,26 +321,19 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
         });
     }
 
-    private Future<String> deployActor(Long roleId, JsonObject snapshot, PbChannelId channelId, boolean newRole) {
+    private Future<Long> deployActor(Long roleId, JsonObject snapshot, PbChannelId channelId, boolean newRole) {
         if (snapshot == null) {
             log.warn("激活失败, 存档缺失, domain: player, roleId: {}", roleId);
             return Future.succeededFuture(null);
         }
-        Account account = new Account();
-        if (hasChannel(channelId)) {
-            account.setChannelId(new ChannelId(channelId.getChannelId(), channelId.getGatewayServerId()));
+        PlayerShardHandle shard = shardFor(roleId);
+        if (shard == null) {
+            return Future.failedFuture(new IllegalStateException(
+                    "PlayerShardActor 未就绪，无法激活玩家, roleId=" + roleId));
         }
-        PlayerActor actor = new PlayerActor(roleId, account);
-        actor.setInitDoc(snapshot);
-        actor.setNewRole(newRole);
-        if (newRole || account.getChannelId() != null) {
-            log.info("PlayerActor 部署前直写激活上下文, roleId: {}, channelId: {}, newRole: {}",
-                    roleId, account.getChannelId(), newRole);
-        }
-        return VertxHolder.vertx.deployVerticle(actor, new DeployVerticleOptions())
-                .onSuccess(deploymentId -> log.info(
-                        "Actor 激活部署完成, domain: player, roleId: {}, deploymentId: {}",
-                        roleId, deploymentId));
+        return shard.activatePlayer(roleId, snapshot, channelId, newRole)
+                .onSuccess(token -> log.info("PlayerActor 分片激活完成, roleId: {}, shard: {}, token: {}",
+                        roleId, shard.shardIndex(), token));
     }
 
     private static boolean hasChannel(PbChannelId channelId) {
@@ -376,17 +377,83 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
     }
 
     /**
-     * 组件启动：注册必达激活 SPI（玩家预热后移到 {@link #onReady()} 服务就绪后后台执行）
+     * 组件启动：一次性部署固定 N 个 {@link PlayerShardActor} 分片 Verticle、注册分片路由与必达激活 SPI
+     * （玩家预热后移到 {@link #onReady()} 服务就绪后后台执行）
      */
     @Override
     public void start() {
         stopping.set(false);
-        // 注册必达投递 SPI：EventBus 出站拦截器按激活域查注册表调用本组件的 ensureActive。
+        deployShards();
+        // 注册必达投递 SPI：VertxUtil.*MustDeliver 按激活域查注册表调用本组件的 ensureActive。
         ActorActivatorRegistry.register(EventBusEntry.PLAYER_INTERNAL_EVENT, this);
-        log.info("[start] PlayerActor 域激活器已注册（必达投递 → PlayerManagerComponent.ensureActive）");
+        log.info("[start] PlayerActor 分片托管域已就绪, shardCount={}（必达投递 → PlayerManagerComponent.ensureActive）",
+                PlayerShardRouter.shardCount());
         org.playmore.game.lock.GameLockNamespace.registerAll();
 
         log.info("[start] ==================== {} 组件启动完成====================", name());
+    }
+
+    private void deployShards() {
+        int shardCount = PlayerShardRouter.shardCount();
+        PlayerShardHandle[] deployed = new PlayerShardHandle[shardCount];
+        shardDeploymentIds.clear();
+        // 先注册分片路由再部署消费端，确保消费端就绪瞬间发送侧地址一致
+        EventBusShardRegistry.register(EventBusEntry.PLAYER_INTERNAL_EVENT, PlayerShardRouter::shardSuffix);
+        try {
+            for (int i = 0; i < shardCount; i++) {
+                PlayerShardActor shard = new PlayerShardActor(i);
+                String deploymentId = VertxHolder.vertx
+                        .deployVerticle(shard, new DeployVerticleOptions())
+                        .toCompletionStage()
+                        .toCompletableFuture()
+                        .get(SHARD_DEPLOY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                deployed[i] = shard;
+                shardDeploymentIds.add(deploymentId);
+            }
+            this.shards.set(deployed);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            EventBusShardRegistry.unregister(EventBusEntry.PLAYER_INTERNAL_EVENT);
+            throw new RuntimeException("PlayerShardActor 分片部署被中断", e);
+        } catch (Exception e) {
+            EventBusShardRegistry.unregister(EventBusEntry.PLAYER_INTERNAL_EVENT);
+            throw new RuntimeException("PlayerShardActor 分片部署失败", e);
+        }
+    }
+
+    private void undeployShards() {
+        if (VertxHolder.vertx == null || shardDeploymentIds.isEmpty()) {
+            this.shards.set(null);
+            shardDeploymentIds.clear();
+            return;
+        }
+        CountDownLatch latch = new CountDownLatch(shardDeploymentIds.size());
+        for (String id : shardDeploymentIds) {
+            VertxHolder.vertx.undeploy(id).onComplete(ar -> {
+                if (ar.failed()) {
+                    log.error("PlayerShardActor 卸载失败, deploymentId: {}", id, ar.cause());
+                }
+                latch.countDown();
+            });
+        }
+        try {
+            if (!latch.await(SHARD_DEPLOY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                log.warn("PlayerShardActor 卸载超时, 剩余未完成: {}", latch.getCount());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            this.shards.set(null);
+            shardDeploymentIds.clear();
+        }
+    }
+
+    PlayerShardHandle shardFor(long roleId) {
+        PlayerShardHandle[] current = this.shards.get();
+        if (current == null || current.length == 0) {
+            return null;
+        }
+        return current[PlayerShardRouter.shardOf(roleId)];
     }
 
     /**
@@ -558,6 +625,8 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
         }
         onlineKeys.clear();
         cache.close();
+        EventBusShardRegistry.unregister(EventBusEntry.PLAYER_INTERNAL_EVENT);
+        undeployShards();
         log.info("[stop] ==================== {} 组件停止完成====================", name());
     }
 
@@ -642,10 +711,89 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
     }
 
     /**
-     * 获取活跃玩家的 deploymentId（不刷新 TTL）。
+     * 获取活跃玩家的激活代际令牌（不刷新 TTL，供诊断/检测用；shared 域不暴露 PlayerActor 实例）。
      */
-    public String getDeploymentId(long roleId) {
+    public Long getActivationToken(long roleId) {
         return cache.peek(roleId);
+    }
+
+    // ======================== 全服玩家事件扇出（替代 EventBus.publish 共享广播地址） ========================
+
+    /**
+     * 向当前所有在线玩家发送内部事件（直接遍历在线集合点对点投递，经分片路由器直达所属 {@link PlayerShardActor}）。
+     *
+     * @param event   玩家域内部事件（非广播枚举）
+     * @param payload 事件载荷
+     * @return 本次投递的玩家数
+     */
+    public int broadcastToOnline(PlayerEvent event, Object payload) {
+        return fanoutToIds(onlineKeys, event, payload);
+    }
+
+    /**
+     * 向当前内存全部活跃玩家（在线 + 离线缓存）发送内部事件。
+     *
+     * @param event   玩家域内部事件
+     * @param payload 事件载荷
+     * @return 本次投递的玩家数
+     */
+    public int broadcastToActive(PlayerEvent event, Object payload) {
+        return fanoutToIds(cache.keys(), event, payload);
+    }
+
+    /**
+     * 分片匀速向所有在线玩家扇出事件（避免万级在线同时触发造成瞬时 CPU/队列毛刺）。
+     *
+     * @param event      玩家域内部事件
+     * @param payload    事件载荷
+     * @param batchSize  每批发送人数（≤0 则退化为 200）
+     * @param intervalMs 批次间隔毫秒（≤0 则立即全部发出）
+     */
+    public void broadcastToOnlinePaced(PlayerEvent event, Object payload, int batchSize, long intervalMs) {
+        if (event == null) {
+            return;
+        }
+        Long[] snapshot = onlineKeys.toArray(new Long[0]);
+        if (snapshot.length == 0) {
+            return;
+        }
+        int effectiveBatch = batchSize > 0 ? batchSize : 200;
+        if (intervalMs <= 0 || snapshot.length <= effectiveBatch || VertxHolder.vertx == null) {
+            for (Long roleId : snapshot) {
+                VertxUtil.sendEvent(event, payload, String.valueOf(roleId));
+            }
+            return;
+        }
+        dispatchBroadcastSlice(snapshot, 0, effectiveBatch, intervalMs, event, payload);
+    }
+
+    private static int fanoutToIds(Iterable<Long> roleIds, PlayerEvent event, Object payload) {
+        if (event == null || roleIds == null) {
+            return 0;
+        }
+        int count = 0;
+        for (Long roleId : roleIds) {
+            if (roleId != null) {
+                VertxUtil.sendEvent(event, payload, String.valueOf(roleId));
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private void dispatchBroadcastSlice(Long[] roleIds, int offset, int batchSize,
+                                        long intervalMs, PlayerEvent event, Object payload) {
+        if (stopping.get()) {
+            return;
+        }
+        int end = Math.min(offset + batchSize, roleIds.length);
+        for (int i = offset; i < end; i++) {
+            VertxUtil.sendEvent(event, payload, String.valueOf(roleIds[i]));
+        }
+        if (end < roleIds.length && VertxHolder.vertx != null) {
+            VertxHolder.vertx.setTimer(intervalMs, id ->
+                    dispatchBroadcastSlice(roleIds, end, batchSize, intervalMs, event, payload));
+        }
     }
 
     /**
@@ -855,20 +1003,27 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
     // ======================== 淘汰回调 ========================
 
     /**
-     * 异步卸载 PlayerActor（通过 deploymentId，不持有 Actor 引用，返回卸载完成 Future 供两阶段退役屏障等待）。
-     * <p>卸载成功要求 {@code stop()} 里的存档或本地 WAL 已经收下数据。失败留给退役屏障重试，不会当成成功。</p>
+     * 异步退役 PlayerActor（交由所属 {@link PlayerShardHandle} 等待在途消息排空 + {@code onStop()} 落盘后从分片移除，
+     * 返回完成 Future 供两阶段退役屏障等待）。
+     * <p>卸载成功要求 {@code onStop()} 里的存档或本地 WAL 已经收下数据。失败留给退役屏障重试，不会当成成功。</p>
      */
-    private static Future<Void> undeployActor(Long roleId, String deploymentId) {
-        if (VertxHolder.vertx == null || deploymentId == null) {
+    private Future<Void> undeployActor(Long roleId, Long activationToken) {
+        if (roleId == null) {
             return Future.succeededFuture();
         }
+        PlayerShardHandle shard = shardFor(roleId);
+        if (shard == null) {
+            return Future.succeededFuture();
+        }
+        long token = activationToken == null ? 0L : activationToken;
         try {
-            return VertxHolder.vertx.undeploy(deploymentId)
-                    .onSuccess(v -> log.info("PlayerActor 卸载成功, roleId: {}, deploymentId: {}", roleId, deploymentId))
-                    .onFailure(err -> log.error("PlayerActor 卸载失败, roleId: {}, deploymentId: {}, error: {}",
-                            roleId, deploymentId, err));
+            return shard.deactivatePlayer(roleId, token)
+                    .onSuccess(v -> log.info("PlayerActor 分片退役成功, roleId: {}, shard: {}, token: {}",
+                            roleId, shard.shardIndex(), token))
+                    .onFailure(err -> log.error("PlayerActor 分片退役失败, roleId: {}, shard: {}, token: {}, error: {}",
+                            roleId, shard.shardIndex(), token, err));
         } catch (Exception e) {
-            log.error("PlayerActor 卸载异常, roleId: {}, deploymentId: {}", roleId, deploymentId, e);
+            log.error("PlayerActor 分片退役异常, roleId: {}, shard: {}, token: {}", roleId, shard.shardIndex(), token, e);
             return Future.failedFuture(e);
         }
     }

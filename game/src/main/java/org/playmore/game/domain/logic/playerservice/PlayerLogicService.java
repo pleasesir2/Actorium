@@ -9,7 +9,6 @@ import org.playmore.api.rpc.RpcCmdEnvelope;
 import org.playmore.api.rpc.RpcCmdExecutor;
 import org.playmore.api.util.VertxUtil;
 import org.playmore.api.verticle.eventbus.event.impl.PlayerEvent;
-import org.playmore.api.verticle.eventbus.event.impl.ShareEvent;
 import org.playmore.common.transport.proto.RpcResponse;
 
 /**
@@ -29,15 +28,6 @@ import org.playmore.common.transport.proto.RpcResponse;
 @Log4j2
 @Singleton
 public class PlayerLogicService {
-
-    /**
-     * 服务器启动后处理逻辑
-     *
-     * @param empty 空置方法参数
-     */
-    @ExternalSubscribe(verticle = PlayerActor.class, subscribe = @Subscribe(shareEvent = ShareEvent.SERVER_START))
-    public void serverStartLogic(String empty) {
-    }
 
     /**
      * 接收玩家命令信封（客户端业务入口，经归并入口分发）。
@@ -104,24 +94,6 @@ public class PlayerLogicService {
         } catch (Exception e) {
             log.error("停服 ACK 存档异常, roleId: {}, error: {}", player.getRoleId(), e);
             return false;
-        }
-    }
-
-    /**
-     * 停服前全量存档（广播事件）
-     * <p>
-     * 由 GracefulShutdown 在 Phase 2.5 阶段广播触发，
-     * 所有 PlayerActor 收到后执行 saveNow() 即时存盘，
-     * 确保停服前所有脏数据都写入 DB。
-     *
-     * @param empty 空参数
-     */
-    @ExternalSubscribe(verticle = PlayerActor.class, subscribe = @Subscribe(shareEvent = ShareEvent.SAVE_ALL_BEFORE_SHUTDOWN))
-    public void saveAllBeforeShutdown(String empty) {
-        PlayerActor player = VertxUtil.actor();
-        log.info("停服存档, roleId: {}", player.getRoleId());
-        if (!player.saveNow()) {
-            log.error("停服广播存档未落盘, roleId: {}", player.getRoleId());
         }
     }
 }

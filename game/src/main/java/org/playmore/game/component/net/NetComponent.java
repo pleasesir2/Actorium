@@ -156,10 +156,9 @@ public class NetComponent implements ComponentLifecycle {
             // （安全审计 issue 3：字节载荷/敏感字段不入日志）
             // INFO 关闭时 parseCsBody 反解 + safeLog 遍历脱敏零执行
             if (ProtocolLog.LOG.isInfoEnabled()) {
-                GatewayMessage logged = message;
                 ProtocolLog.LOG.info("[cs-out] 发出消息: cmdId={}, code={}, roleId={}, resp={}",
-                        ProtocolNames.tag(logged.getCmdId()), logged.getCode(), logged.getRoleId(),
-                        ProtocolLog.lazy(() -> ProtoLogSanitizer.safeLog(parseCsBody(logged))));
+                        ProtocolNames.tag(message.getCmdId()), message.getCode(), message.getRoleId(),
+                        ProtocolLog.lazy(() -> ProtoLogSanitizer.safeLog(parseCsBody(message))));
             }
         }
         GatewayMessage routed = message.toBuilder()
